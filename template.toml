@@ -10,13 +10,13 @@ slug = "talk-to-write"
 title = "Talk to Write"
 description = "Think through your writing, speak your ideas, and review edits in your own voice"
 thumbnail = "template.svg"
-version = "v6"
+version = "v7"
 
 # How this template is DERIVED from the workspace it came from. An
 # update re-runs this recipe rather than diffing two repos, which is what
 # keeps an exclusion excluded even though the thing still exists upstream.
 [recipe]
-include = ["system/apps/talk_to_write", "system/supervisord.conf.d/talk-to-write.conf", ".agents/skills/talk-to-write", ".agents/skills/suggest-voice-edits"]
+include = ["system/apps/talk_to_write", "system/supervisord.conf.d/talk-to-write.conf", ".agents/skills/talk-to-write", ".agents/skills/suggest-voice-edits", "docs/demo/talk-to-write-desktop-phone.png", "docs/demo/talk-to-write-desktop.png", "docs/demo/talk-to-write-mobile.png", "docs/demo/talk-to-write-mobile-thinking.png"]
 data_include = []
 exclude = [
   "data/ -- no runtime data ships: documents, pages, media, trash, versions, suggestions, transcripts, thread histories, Thinking conversations and runs, essay intentions, editor reads, voice samples, settings, screen state",
@@ -26,10 +26,10 @@ exclude = [
   "Thinking.rename and Versions.move, which only served notes-folder renames",
   "the publisher's voice-bank readers (website, notes vaults, chat and recording exports) and their allow/deny lists in build_voice_bank.py",
   "every other app, skill, routine and service of the source workspace",
-  "demo media under docs/demo (screenshots and recordings of the publisher's writing shipped in v3-v5); removed from the tree and README",
+  "demo media under docs/demo (screenshots and recordings of the publisher's writing shipped in v3-v5); removed from the tree and README, and never brought back; only the four v7 screenshots of fictional demonstration content listed in include ship there",
 ]
 modification_rules = [
-  "no demo media: no screenshots, recordings or rendered excerpts of the publisher's writing ship in the tree or the README",
+  "no personal demo media: no screenshots, recordings or rendered excerpts of the publisher's writing, conversations, accounts or data ship in the tree or the README; the only screenshots allowed are actual app captures of invented demonstration content (a fictional essay and sample conversation, captured on a scratch copy of the app with empty data), labelled as such in the README",
   "packaging fits this template's workspace: the app is a member of the root uv workspace, so it carries no lockfile or uv source pins of its own (it inherits the root's), and its supervisord program runs the console script the workspace build installs as the app's own uv tool",
   "Canvas is the only category: remove any second category, notes-folder integration or route that could read a folder outside the app's data directory; unknown sides and saved hashes fall back to the Canvas list",
   "no publisher identity anywhere in included code, prompts, comments, docs, fixtures or assets: no names, gendered pronouns for the writer, personal preferences, private paths, domains, essay titles or passages, or conversation extracts",

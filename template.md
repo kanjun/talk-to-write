@@ -2,7 +2,7 @@
 title: "Talk to Write"
 description: "Think through your writing, speak your ideas, and review edits in your own voice"
 thumbnail: "template.svg"
-version: v6
+version: v7
 format: v2
 ---
 
@@ -71,7 +71,7 @@ it in Writing for the writer to accept or skip.
 
 ## Recipe
 
-This template is version `v6`. It is not a fork of the
+This template is version `v7`. It is not a fork of the
 workspace it came from -- it is DERIVED from it by a recipe: include these
 paths, leave these out, apply these published-version rules. An update re-runs
 the recipe against the current workspace and publishes the result as the next
@@ -173,6 +173,8 @@ This is distinct from "Adaptation history" below, which is the ADOPTERS' log.
 ### v5 (2026-11-25) -- steadier editing position on phones and passage matching that preserves footnote references
 
 ### v6 (2026-12-04) -- the current app: Canvas only (the Talk tab, Garden notes folder and talk-back council are gone), a Writing and a Thinking view per document with a discussion-first Thinking partner on a ChatGPT subscription signed in through Studio, suggestions reviewed one sentence-sized change at a time with a reversible original/proposed preview, a deeper Suggest edits pass, optional voice samples, a phone-friendly header, and no demo media
+
+### v7 (2026-12-04) -- desktop and mobile screenshots with fictional demonstration content
 
 ## Adaptation history
 

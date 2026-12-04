@@ -1,6 +1,17 @@
 # Talk to Write
 
 <p align="center">
+  <img alt="Talk to Write on a laptop, with an essay in Writing beside its Thinking conversation, and on a phone, reviewing a suggested change with Accept and Skip" src="docs/demo/talk-to-write-desktop-phone.png" width="1200">
+</p>
+
+Laptop: the essay in Writing beside its Thinking conversation, with the suggested change
+marked in place. Phone: reviewing that change before accepting it.
+Actual app screens with a fictional essay and sample conversation.
+[Desktop screenshot](docs/demo/talk-to-write-desktop.png) ·
+[Phone screenshot](docs/demo/talk-to-write-mobile.png) ·
+[Phone Thinking screenshot](docs/demo/talk-to-write-mobile-thinking.png)
+
+<p align="center">
   <a href="https://studio.imbue.com/open?git_url=https://github.com/kanjun/talk-to-write"><img alt="Open in Imbue Studio" height="64" src="https://img.shields.io/badge/Open%20in%20Imbue%20Studio-D8D1C0?style=for-the-badge"></a>
 </p>
 
@@ -32,6 +43,10 @@ helps you work out what you actually mean, and proposes edits you review one at 
 5. **Tune how it talks back.** The sliders icon sets a mode (find what I mean,
    clarify, expand, challenge, make it usable) and five dials such as affirm vs.
    push back and fast vs. deep.
+
+<p align="center">
+  <img alt="Thinking on a phone: a question about a selected paragraph, a reply about what the scene does for the essay, and a button to review the resulting suggestions in Writing" src="docs/demo/talk-to-write-mobile-thinking.png" width="320">
+</p>
 
 You can also ask your workspace chat for help ("propose a tighter ending for my
 sailing essay"); its proposals land in the same review flow. Thinking runs on your

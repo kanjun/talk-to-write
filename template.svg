@@ -5,11 +5,11 @@
   <rect x="18" y="14" width="150" height="132" rx="9" fill="#FBF6EC" stroke="#2A2220" stroke-opacity="0.18"/>
   <!-- tabs -->
   <rect x="26" y="22" width="38" height="12" rx="6" fill="#EADFCB"/>
-  <text x="45" y="31" font-family="Georgia, serif" font-size="7" fill="#2A2220" fill-opacity="0.6" text-anchor="middle">Talk</text>
+  <text x="45" y="31" font-family="Georgia, serif" font-size="7" fill="#2A2220" fill-opacity="0.6" text-anchor="middle">Canvas</text>
   <rect x="68" y="22" width="42" height="12" rx="6" fill="#2A2220"/>
-  <text x="89" y="31" font-family="Georgia, serif" font-size="7" fill="#FBF6EC" text-anchor="middle">Canvas</text>
+  <text x="89" y="31" font-family="Georgia, serif" font-size="7" fill="#FBF6EC" text-anchor="middle">Writing</text>
   <rect x="114" y="22" width="44" height="12" rx="6" fill="#EADFCB"/>
-  <text x="136" y="31" font-family="Georgia, serif" font-size="7" fill="#2A2220" fill-opacity="0.6" text-anchor="middle">Garden</text>
+  <text x="136" y="31" font-family="Georgia, serif" font-size="7" fill="#2A2220" fill-opacity="0.6" text-anchor="middle">Thinking</text>
   <!-- document title and text -->
   <text x="28" y="52" font-family="Georgia, serif" font-size="10" font-weight="bold" fill="#2A2220">The quiet hour</text>
   <rect x="28" y="59" width="128" height="3.5" rx="1.75" fill="#2A2220" fill-opacity="0.22"/>
