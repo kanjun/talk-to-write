@@ -1,4 +1,4 @@
-// Talk to Write: the page. Talk (the chat), Canvas (documents and pages), Garden (notes),
+// Talk to Write: the page. Canvas (documents and pages), each document's Writing and Thinking views,
 // and the floating mic that sends what you say, with where you are and what you're pointing at.
 "use strict";
 
@@ -6,7 +6,6 @@ const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const TRASH_ICON = '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M9 3h6l1 2h4v2H4V5h4zM6 9h12l-1 12H7z"/></svg>';
 const PAGE_ICON = '<svg class="kind" width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M4 4h7v7H4zM13 4h7v4h-7zM13 10h7v10h-7zM4 13h7v7H4z"/></svg>';
-const LOCK_ICON = '<svg class="lock" width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><path d="M7 10V7a5 5 0 0 1 10 0v3h1v11H6V10zm2 0h6V7a3 3 0 0 0-6 0z"/></svg>';
 // Side by side: the second pane is this same page in a frame (address ?beside=1). It runs on its
 // own, but tells the outer page where it is, and the outer page passes that on to the chat.
 const BESIDE = new URLSearchParams(location.search).has("beside");
@@ -57,19 +56,59 @@ function armed(btn) {
 
 // ---------------------------------------------------------------------------
 // Where we are. The hash holds the right-hand side: #canvas, #canvas/doc/<id>,
-// #canvas/page/<id>, #canvas/trash, #k, #k/<note id>, #k/trash.
+// #canvas/page/<id>, #canvas/trash. Anything else opens the Canvas list.
 // ---------------------------------------------------------------------------
 const state = { side: "canvas", view: "list", kind: null, id: null, title: null, doc: null, editing: false };
+let thinkingPointing = null;
+const thinkingView = new ThinkingView({
+  api, toast,
+  getContext: () => screen(),
+  spokenReply: (text) => speak(text),
+  getEntry: () => state.view === "doc" ? { side: state.side, kind: state.kind, id: state.id } : null,
+  beforeThinking: async () => {
+    if (listening || sendQueued) { toast("Finish your recording before switching to Thinking."); return false; }
+    const selected = thinkingView.active && !thinkingView.split ? thinkingPointing : pointing();
+    saveSpot();
+    if (state.editing) await finishEditing();
+    closeHistory();
+    if (!thinkingView.active) stopSpeaking();
+    thinkingPointing = selected;
+    thinkingView.updateSelection(selected);
+    if (selected) showAbout(selected.text || selected.caption || "Selected image");
+    return true;
+  },
+  beforeSend: async () => {
+    if (listening || sendQueued) { toast("Finish your recording before sending a message."); return false; }
+    if (state.editing) await finishEditing();
+    return true;
+  },
+  changed: () => { if (state.view === "doc") refreshDoc(); },
+  reviewSuggestions: async (ids) => {
+    const entry = docQuery();
+    holdBars();
+    document.body.classList.remove("tucked");
+    if (state.editing) await finishEditing();
+    closeHistory(); closePop();
+    await loadDoc(true);
+    if (entry !== docQuery() || state.view !== "doc") return;
+    const matches = (id) => ids.some(parent => id === parent || id.startsWith(parent + "-p"));
+    const target = [...art.querySelectorAll(".edit[data-sid]")]
+      .find(node => node.dataset.sid.split(",").some(matches));
+    if (!target) { toast("These suggestions have already been reviewed or are no longer available."); return; }
+    const scroller = $("docScroll");
+    holdBars();
+    scroller.scrollTop += target.getBoundingClientRect().top - visibleTop() - 24;
+    thinkingView.scrollPositions[0] = scroller.scrollTop;
+    target.tabIndex = -1;
+    target.focus({ preventScroll: true });
+    saveSpot();
+  },
+});
 
 function parseHash() {
   const h = decodeURIComponent(location.hash.slice(1));
-  if (h.startsWith("k")) {
-    const rest = h.slice(2);
-    if (!rest) return { side: "k", view: "list" };
-    if (rest === "trash") return { side: "k", view: "trash" };
-    return { side: "k", view: "doc", kind: "note", id: rest };
-  }
   const parts = h.split("/");
+  if (parts[0] !== "canvas") return { side: "canvas", view: "list" };
   if (parts[1] === "trash") return { side: "canvas", view: "trash" };
   if (parts[1] === "doc" && parts[2]) return { side: "canvas", view: "doc", kind: "doc", id: parts[2] };
   if (parts[1] === "page" && parts[2]) return { side: "canvas", view: "page", kind: "page", id: parts[2] };
@@ -77,10 +116,9 @@ function parseHash() {
 }
 
 const hashFor = (side, view, kind, id) => {
-  const s = side === "k" ? "k" : "canvas";
-  if (view === "list") return "#" + s;
-  if (view === "trash") return `#${s}/trash`;
-  if (side === "k") return "#k/" + encodeURIComponent(id);
+  void side;  // Canvas is the only side
+  if (view === "list") return "#canvas";
+  if (view === "trash") return "#canvas/trash";
   return `#canvas/${kind}/${encodeURIComponent(id)}`;
 };
 
@@ -93,7 +131,7 @@ function goHash(h) {
   route();
 }
 
-// Where the user was, kept on this device: the last screen on each tab, and for each document
+// Where the writer was, kept on this device: the last screen on each tab, and for each document
 // the paragraph that was at the top of the screen, so the app opens right back there.
 const places = (() => { try { return JSON.parse(localStorage.getItem("ttw-places")) || {}; } catch { return {}; } })();
 places.spots = places.spots || {};
@@ -111,39 +149,52 @@ function setTab(tab) {
 }
 
 async function route() {
+  document.querySelectorAll(".document-menu[open]").forEach((menu) => { menu.open = false; });
   const r = parseHash();
   clearTimeout(spotTimer); saveSpot();
   if (state.editing) await finishEditing();
+  thinkingView.leave();
   Object.assign(state, { side: r.side, view: r.view, kind: r.kind || null, id: r.id || null, title: null, doc: null });
   rememberScreen(r);
-  if (document.body.dataset.tab !== "talk" || isDesktop()) setTab(r.side);
+  setTab(r.side);
   document.body.classList.remove("tucked");
   document.body.classList.toggle("doc-open", r.view === "doc");
   if (r.view !== "doc") document.body.classList.remove("full");
-  $("canvasList").hidden = !(r.side === "canvas" && r.view === "list");
-  $("kList").hidden = !(r.side === "k" && r.view === "list");
+  $("canvasList").hidden = r.view !== "list";
   $("trashView").hidden = r.view !== "trash";
   $("pageView").hidden = r.view !== "page";
   $("docView").hidden = r.view !== "doc";
-  document.querySelectorAll(".back-label").forEach((el) => (el.textContent = r.side === "k" ? "Garden" : "Canvas"));
+  document.querySelectorAll(".back-label").forEach((el) => {
+    el.textContent = "Canvas";
+    el.closest("button").setAttribute("aria-label", "Back to " + el.textContent);
+  });
   clearPick();
-  if (r.view === "list") (r.side === "k" ? loadK() : loadCanvas());
+  if (r.view === "list") loadCanvas();
   else if (r.view === "trash") loadTrash();
   else if (r.view === "page") loadPage();
   else loadDoc();
   reportScreen();
 }
 
-document.querySelectorAll(".tabs button").forEach((b) => (b.onclick = () => {
+document.querySelectorAll(".tabs button[data-tab]").forEach((b) => (b.onclick = () => {
   const tab = b.dataset.tab;
-  if (tab === "talk") { if (!isDesktop()) setTab("talk"); reportScreen(); return; }
-  if (tab === state.side && document.body.dataset.tab !== "talk") { go(tab, "list"); return; }
+  if (tab === state.side) { go(tab, "list"); return; }
   setTab(tab);
   if (tab !== state.side) goHash(places[tab] || hashFor(tab, "list")); else reportScreen();
 }));
 // The back button always goes to this tab's list. (Retracing history could land on the other
 // tab, or go nowhere when the app opened straight into a document.)
 document.querySelectorAll("[data-back]").forEach((b) => (b.onclick = () => go(state.side, "list")));
+document.addEventListener("click", (event) => {
+  document.querySelectorAll(".document-menu[open]").forEach((menu) => {
+    if (!menu.contains(event.target) || event.target.closest(".document-menu button")) menu.open = false;
+  });
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") document.querySelectorAll(".document-menu[open]").forEach((menu) => {
+    menu.open = false; menu.querySelector("summary").focus();
+  });
+});
 addEventListener("popstate", route);
 
 // ---------------------------------------------------------------------------
@@ -188,41 +239,13 @@ async function loadCanvas() {
     wireRow(li, () => go("canvas", it.kind, it.kind, it.id), () => trashItem("canvas", it.kind, it.id), hashFor("canvas", it.kind, it.kind, it.id));
     ul.append(li);
   }
+  $("canvasEmpty").hidden = data.items.length > 0;
   const add = document.createElement("li");
   add.className = "new"; add.textContent = "+ New";
   add.onclick = async () => { const made = await api("/api/canvas/new", { json: {} }); go("canvas", "doc", "doc", made.id); setTimeout(() => startEditing(true), 150); };
   ul.append(add);
   setTrashCount("canvas", data.trash);
 }
-
-let kQuery = "";
-async function loadK() {
-  const q = $("kSearch").value.trim();
-  kQuery = q;
-  const data = await api("/api/garden?q=" + encodeURIComponent(q));
-  if (q !== kQuery) return;
-  const ul = $("kItems");
-  ul.innerHTML = "";
-  if (!data.available) {
-    $("kEmpty").hidden = false;
-    $("kEmpty").textContent = data.connected
-      ? "Your notes folder isn't reachable right now."
-      : "Connect a notes folder to use the Garden: ask the chat to connect your notes folder.";
-    return;
-  }
-  for (const n of data.items) {
-    const li = document.createElement("li");
-    li.dataset.id = n.id;
-    li.innerHTML = rowHtml(n.title, `<span class="when">${when(n.modified)}${n.public ? "" : LOCK_ICON}</span>`);
-    wireRow(li, () => go("k", "doc", "note", n.id), () => trashItem("k", "note", n.id), hashFor("k", "doc", "note", n.id));
-    ul.append(li);
-  }
-  $("kEmpty").hidden = data.items.length > 0;
-  $("kEmpty").textContent = q ? "No notes match." : "No notes yet.";
-  setTrashCount("k", data.trash);
-}
-let searchTimer;
-$("kSearch").oninput = () => { clearTimeout(searchTimer); searchTimer = setTimeout(() => { loadK(); reportScreen(); }, 180); };
 
 function setTrashCount(side, n) {
   document.querySelector(`.trash-row[data-trash="${side}"] .count`).textContent = n;
@@ -232,10 +255,10 @@ document.querySelectorAll(".trash-row").forEach((b) => (b.onclick = () => go(b.d
 async function trashItem(side, kind, id) {
   try {
     const res = await api("/api/trash", { json: { side, kind, id } });
-    if (state.view !== "list") go(side, "list"); else (side === "k" ? loadK() : loadCanvas());
+    if (state.view !== "list") go(side, "list"); else loadCanvas();
     toast("Moved to Trash", async () => {
       const back = await api("/api/trash/restore", { json: { side, name: res.name } });
-      (side === "k" ? loadK : loadCanvas)();
+      loadCanvas();
       void back;
     });
   } catch (err) { toast(err.message); }
@@ -279,7 +302,7 @@ async function loadPage() {
 }
 
 // ---------------------------------------------------------------------------
-// Documents and garden notes
+// Documents
 // ---------------------------------------------------------------------------
 const docQuery = () => `side=${state.side}&kind=${state.kind}&id=${encodeURIComponent(state.id)}`;
 
@@ -291,7 +314,7 @@ async function loadDoc(keepScroll) {
   catch (err) { toast(err.message); go(state.side, "list"); return; }
   showDoc(data);
   if (state.editing) {
-    // While the user is typing (after the user accepted or skipped a suggestion): the changed words are
+    // While the writer is typing (after accepting or skipping a suggestion): the changed words are
     // replaced in place and the suggestions redrawn; the page stays where it is.
     ed().replaceAll(data.body);
     ed().setMarks(editorMarks());
@@ -299,12 +322,14 @@ async function loadDoc(keepScroll) {
     reopenInEditor();
   } else if (keepScroll) $("docScroll").scrollTop = scroll; else returnToSpot();
   reportScreen();
+  if (!keepScroll) thinkingView.restore();
 }
 
 // The document as it came from the server, drawn on the page.
 function showDoc(data) {
   state.doc = data; state.title = data.title;
-  $("publicTag").hidden = !data.public;
+  $("thinkingTitle").textContent = data.title;
+  $("entryTitle").textContent = data.title;
   setSuggesting(!!data.suggesting);
   $("sourceLink").hidden = !data.source_url;
   if (data.source_url) $("sourceLink").href = data.source_url;
@@ -313,12 +338,12 @@ function showDoc(data) {
   renderArticle();
 }
 
-// --- their spot in each document -------------------------------------------------
+// --- the writer's spot in each document -------------------------------------------------
 const spotKey = () => `${state.side}/${state.id}`;
 let spotTimer, returning = false;
 
 function saveSpot() {
-  if (state.view !== "doc" || !state.doc || historyOpen || returning) return;
+  if (state.view !== "doc" || !state.doc || historyOpen || returning || (thinkingView.active && !thinkingView.split)) return;
   let text = "", offset = 0;
   if (state.editing) {
     const at = topIndexInEditor();
@@ -347,7 +372,7 @@ function returnToSpot() {
   };
   returning = true;
   apply();
-  // Pictures above their place load after this and push it down: follow them until the user scrolls themselves.
+  // Pictures above their place load after this and push it down: follow them until the writer scrolls themselves.
   let done = false;
   const stop = () => { done = true; returning = false; art.removeEventListener("load", follow, true); };
   const follow = () => { if (!done) apply(); };
@@ -362,19 +387,16 @@ document.addEventListener("visibilitychange", () => { if (document.visibilitySta
 addEventListener("pagehide", saveSpot);
 
 // The title and text the page was last drawn from.
-let drawnAs = "";
+let drawnAs = "", readingMap = null;
 function renderArticle() {
   const art = $("article");
   const d = state.doc;
   art.innerHTML = (d.kind === "page" ? "" : `<h1>${esc(d.title)}</h1>`) + d.html;
   drawnAs = d.title + "\n" + d.body;
-  art.querySelectorAll("a.wikilink").forEach((a) => (a.onclick = async (e) => {
-    e.preventDefault();
-    const found = await api("/api/garden/resolve?name=" + encodeURIComponent(a.dataset.note));
-    if (found.id) go("k", "doc", "note", found.id); else toast("That note isn't in your garden.");
-  }));
   wrapWords(art);
   showSuggestions();
+  markNoteSuggestions(art);
+  readingMap = TTWEditor.createReadingMap(art, d.body, {title: d.kind === "page" ? null : art.firstElementChild});
 }
 
 // --- pointing: tap picks one word, drag picks more; figures as a whole -------
@@ -445,15 +467,27 @@ function showAbout(label, said) {
 }
 
 function clearPick() {
+  thinkingPointing = null;
   anchor = focus = -1;
   words.forEach((w) => w.classList.remove("picked", "first", "last"));
   if (pickedFig) { pickedFig.classList.remove("picked"); pickedFig = null; }
   $("about").hidden = true;
   refreshBubble();
   scopeChanged();
-  if (BESIDE) reportScreen(); // the outer page sends what the user points at here along with what the user says
+  thinkingPointing = null;
+  thinkingView.updateSelection(null);
+  if (BESIDE) reportScreen(); // the outer page sends what the writer points at here along with what the writer says
 }
 $("clearAbout").onclick = clearPick;
+$("clearThinkingSelection").onclick = clearPick;
+for (const event of ["pointerup", "keyup"]) $("mdsrc").addEventListener(event, () => {
+  if (!thinkingView.split || !state.editing) return;
+  const selection = ed().cursorText();
+  if (selection.picked) {
+    thinkingPointing = { what: "text", text: selection.picked, in_passage: selection.line };
+    thinkingView.updateSelection(thinkingPointing);
+  }
+});
 
 const art = $("article");
 const wordAt = (x, y) => { const el = document.elementFromPoint(x, y); return el && el.classList.contains("w") ? words.indexOf(el) : -1; };
@@ -568,7 +602,7 @@ function indexInSource(src, text, textOffset = 0) {
 }
 
 // The first block of the article showing at the top of the screen, and how far down it sits.
-// With `whole`, the first block that starts on the screen: the one the user is looking at.
+// With `whole`, the first block that starts on the screen: the one the writer's looking at.
 function topBlock(whole = false) {
   const scroller = $("docScroll"), top = scroller.getBoundingClientRect().top;
   const blocks = art.querySelectorAll("p, li, h1, h2, h3, h4, blockquote, figcaption, td");
@@ -590,114 +624,85 @@ let editorInst = null;
 function ed() {
   if (!editorInst) editorInst = TTWEditor.createEditor($("mdsrc"), "", {
     onChange: () => { clearTimeout(saveTimer); saveTimer = setTimeout(save, 900); },
+    onUpdate: (update) => {
+      if (editViewport.place && update.docChanged) {
+        editViewport.place = {...editViewport.place,
+          pos: update.changes.mapPos(editViewport.place.pos, 1), doc: update.state.doc};
+      }
+      if (update.docChanged || update.geometryChanged) scheduleViewportCapture();
+    },
     drawMark: (key) => drawSpot(key),
+    onNote: (label, el) => openNoteCard(label, el),
   });
   return editorInst;
 }
 
-// There's no Edit button: a double-tap starts typing right where the user tapped (`tap` is the
+// There's no Edit button: a double-tap starts typing right where the writer tapped (`tap` is the
 // point and the paragraph under it), and lowering the keyboard or tapping away goes back to reading.
 function startEditing(focusTitle, tap) {
-  if (!state.doc || state.editing) return;
-  // Save the reading-view caret before any layout or keyboard change.
-  let tappedIndex = null, tappedTop = null;
-  if (tap && tap.block) {
-    let range = document.caretRangeFromPoint ? document.caretRangeFromPoint(tap.x, tap.y) : null;
-    if (!range && document.caretPositionFromPoint) {
-      const point = document.caretPositionFromPoint(tap.x, tap.y);
-      if (point) { range = document.createRange(); range.setStart(point.offsetNode, point.offset); range.collapse(true); }
-    }
-    if (range && tap.block.contains(range.startContainer)) {
-      const prefix = document.createRange(); prefix.selectNodeContents(tap.block);
-      prefix.setEnd(range.startContainer, range.startOffset);
-      const found = indexInSource(state.doc.body, tap.block.textContent, prefix.toString().length);
-      if (found >= 0) tappedIndex = found;
-      const rect = range.getBoundingClientRect();
-      if (rect.height) tappedTop = rect.top;
-    }
+  if (!state.doc || state.editing || stopping) return;
+  cancelReadingPosition();
+  const scroller = $("docScroll"), vv = window.visualViewport;
+  const bounds = scroller.getBoundingClientRect();
+  const top = Math.max(bounds.top, vv?.offsetTop || 0, $("docBars").getBoundingClientRect().bottom) + 8;
+  const bottom = Math.min(bounds.bottom, (vv?.offsetTop || 0) + (vv?.height || innerHeight)) - 8;
+  const mapped = readingMap?.source === state.doc.body ? readingMap.capture(top, bottom) : null;
+  const entry = mapped ? {pos: mapped.pos, y: mapped.range.getBoundingClientRect().top - (vv?.offsetTop || 0)} : null;
+  const distance = scroller.scrollTop;
+  let tapped = null;
+  if (tap) {
+    const range = document.caretRangeFromPoint?.(tap.x, tap.y);
+    if (range) tapped = readingMap?.fromDOM(range.startContainer, range.startOffset)?.pos;
   }
   state.editing = true;
-  let place = focusTitle ? null : topBlock(true);
-  if (tap && tap.block) place = { block: tap.block, offset: tap.block.getBoundingClientRect().top - $("docScroll").getBoundingClientRect().top };
+  editViewport = {place: null, frozen: false, height: vv?.height || innerHeight, opening: true};
   clearPick();
-  const scroller = $("docScroll");
-  // The page stays on screen exactly as the user sees it while the editor lines up underneath;
-  // then the two swap in one go, so nothing on screen moves.
   const unfreeze = freezeArticle();
-  // A garden note's title is its file name: changing it renames the note (see renameNote).
   $("titleInput").hidden = false;
   $("titleInput").value = state.doc.title;
   holdBars();
-  // The bars (with the formatting bar) come back if the user had scrolled them away; they float
-  // over the text, so this doesn't move it.
   document.body.classList.remove("tucked");
-  // The formatting bar appears under the top bar and pushes the text area down by its height;
-  // that difference comes off the paragraph's distance from the top, so the text stays put.
-  const topBefore = scroller.getBoundingClientRect().top;
   document.body.classList.add("editing");
-  const shift = scroller.getBoundingClientRect().top - topBefore;
   clipFrozen();
   $("mdsrc").hidden = false;
   const e = ed();
   e.reset(state.doc.body);
   e.setMarks(editorMarks());
-  if (focusTitle) { unfreeze(); $("titleInput").focus(); $("titleInput").select(); return; }
-  // Open the editor at the same place the user was reading, with the cursor there.
-  let index = 0;
-  if (place && place.block.tagName !== "H1") {
-    const found = indexInSource(state.doc.body, place.block.textContent);
-    if (found >= 0) index = found;
+  scroller.scrollTop = distance;
+  if (focusTitle) {
+    unfreeze(); editViewport.opening = false;
+    $("titleInput").focus({preventScroll: true}); $("titleInput").select(); return;
   }
-  // Same distance from the top as the paragraph had (if it started above the screen, just as far above).
-  // The editor measures lines as it shows them, so the position is set again each frame until it holds.
-  let offset = place ? place.offset - shift : 0;
-  const exact = () => { scroller.scrollTop = index ? $("mdsrc").offsetTop + e.topOf(index) - offset : 0; };
-  // The cursor goes in place before focusing: a phone scrolls to wherever the cursor is when the
-  // keyboard opens, and would otherwise jump to the last place the user edited.
-  // On a heading the cursor would show its "##" and shift the line; it goes to the text below instead.
-  let cursorAt = index;
-  const lineStart = state.doc.body.lastIndexOf("\n", index - 1) + 1;
-  if (/^#{1,6} /.test(state.doc.body.slice(lineStart, lineStart + 7))) {
-    const next = state.doc.body.slice(index).search(/\n\s*\n(?=\S)/);
-    if (next >= 0) cursorAt = index + next + state.doc.body.slice(index + next).match(/^\n\s*\n/)[0].length;
-  }
-  // Align before resolving the tap. Resolve it ONCE, before focus opens the keyboard:
-  // repeating hit-testing during keyboard animation changes which word is selected.
-  e.select(cursorAt);
-  exact();
-  if (tappedIndex != null) cursorAt = tappedIndex;
-  else if (tap) {
-    const p = e.posAt(tap.x, tap.y);
-    if (p != null) cursorAt = p;
-  }
-  e.select(cursorAt);
-  const caret = e.view.coordsAtPos(cursorAt);
-  const targetTop = tappedTop != null ? tappedTop : caret ? caret.top : tap ? tap.y : scroller.getBoundingClientRect().top;
   const keepPlace = () => {
-    const c = e.view.coordsAtPos(cursorAt);
-    if (!c) return;
-    const vv = window.visualViewport, r = scroller.getBoundingClientRect();
-    const visibleTop = Math.max(r.top, vv ? vv.offsetTop : 0);
-    const visibleBottom = Math.min(r.bottom, vv ? vv.offsetTop + vv.height : innerHeight);
-    // Keep the original line in place unless the keyboard would cover it.
-    const wanted = Math.max(visibleTop + 8, Math.min(targetTop, visibleBottom - (c.bottom - c.top) - 24));
-    const delta = c.top - wanted;
-    if (Math.abs(delta) > 1) scroller.scrollTop += delta;
+    if (!entry) return;
+    const rect = editorGlyph(entry.pos);
+    if (!rect) {
+      // Estimated heights can change once wrapped paragraphs are drawn. Ask the
+      // editor to materialize this source position before measuring its glyph.
+      e.scrollTo(entry.pos, entry.y - scroller.getBoundingClientRect().top);
+      return;
+    }
+    const delta = rect.top - ((window.visualViewport?.offsetTop || 0) + entry.y);
+    if (Math.abs(delta) > 0.5) scroller.scrollTop += delta;
   };
-  // Focus stays synchronous with the double-tap so iOS permits the keyboard to open.
+  // Source positions come from complete rendered passages. A missing mapping never
+  // means position zero: align by distance, then hit-test the visible editor instead.
+  if (entry) { e.select(entry.pos); scroller.scrollTop = $("mdsrc").offsetTop + e.topOf(entry.pos) - entry.y; }
+  if (entry && !editorGlyph(entry.pos)) e.scrollTo(entry.pos, entry.y - bounds.top);
+  keepPlace();
+  const cursor = tapped ?? (tap ? e.posAt(tap.x, tap.y) : null) ?? entry?.pos ?? e.posAt(bounds.left + 40, top + 20);
   cancelEditPosition();
-  const transition = holdScroll(keepPlace);
+  const transition = holdScroll(() => { keepPlace(); scheduleViewportCapture(); });
   cancelEditPosition = transition;
-  e.placeCursor(cursorAt);
-  let last = "", still = 0, frames = 0;
+  if (cursor != null) e.placeCursor(cursor); else e.focus();
+  let frames = 0, last = null, stable = 0;
   const settle = () => {
-    if (!state.editing || !transition.active()) { unfreeze(); return; }
+    if (!state.editing || !transition.active()) { unfreeze(); editViewport.opening = false; scheduleViewportCapture(); return; }
     keepPlace();
-    const c = e.view.coordsAtPos(cursorAt);
-    const now = `${scroller.scrollTop}/${c ? Math.round(c.top) : ""}`;
-    still = now === last ? still + 1 : 0; last = now;
-    if (still < 2 && frames++ < 20) { requestAnimationFrame(settle); return; }
-    unfreeze();
+    const y = entry ? editorGlyph(entry.pos)?.top : scroller.scrollTop;
+    stable = y != null && y === last ? stable + 1 : 0; last = y;
+    if (stable < 2 && frames++ < 20) { requestAnimationFrame(settle); return; }
+    unfreeze(); editViewport.opening = false; scheduleViewportCapture();
   };
   requestAnimationFrame(settle);
 }
@@ -763,7 +768,7 @@ async function finishEditing() {
   if (!state.editing) return;
   cancelEditPosition();
   clearTimeout(saveTimer);
-  await save();
+  await save(true);
   state.editing = false;
   $("titleInput").hidden = true;
   $("mdsrc").hidden = true;
@@ -771,51 +776,19 @@ async function finishEditing() {
   art.hidden = false;
 }
 
-// A garden note's title is its file name in their vault, so a new title renames the note (and
-// every link to it). Done once the user leaves the title, not on each keystroke.
-let renaming = null;
-async function renameNote() {
-  if (state.side !== "k" || !state.doc) return;
-  if (renaming) return renaming;
-  const title = $("titleInput").value.trim();
-  if (!title || title === state.doc.title) { $("titleInput").value = state.doc.title; return; }
-  if (state.doc.public && !confirm(`"${state.doc.title}" is marked public. If you publish your notes somewhere, renaming it may change its web address, so links to the old address could stop working. Rename it?`)) {
-    $("titleInput").value = state.doc.title;
-    return;
-  }
-  $("saveStatus").textContent = "Renaming...";
-  renaming = api("/api/garden/rename", { json: { id: state.id, title } })
-    .then((res) => {
-      state.id = res.id; state.doc.title = title; state.title = title; state.doc.modified = res.modified;
-      // Its links to itself now use the new title: the editor takes that text, unless the user has changed it.
-      if (state.editing && ed().value === state.doc.body && res.body !== state.doc.body) ed().reset(res.body);
-      state.doc.body = res.body;
-      history.replaceState({}, "", hashFor("k", "doc", "note", res.id));
-      rememberScreen(parseHash());
-      $("saveStatus").textContent = "Renamed";
-    })
-    .catch((err) => { $("titleInput").value = state.doc.title; $("saveStatus").textContent = ""; toast(err.message); })
-    .finally(() => { renaming = null; });
-  return renaming;
-}
-$("titleInput").addEventListener("blur", () => { if (state.side === "k") renameNote(); });
-$("titleInput").addEventListener("keydown", (e) => {
-  if (e.key === "Enter" && state.side === "k") { e.preventDefault(); renameNote().then(() => ed().focus()); }
-});
-
-async function save() {
+// `tidy` (once the writer's done typing): the notes go to the end of the file in reading order.
+async function save(tidy = false) {
   if (!state.doc) return;
-  await renameNote();
   const body = ed().value, title = $("titleInput").value.trim() || "Untitled";
-  if (body === state.doc.body && (state.side === "k" || title === state.doc.title)) return;
+  if (body === state.doc.body && title === state.doc.title) return true;
   $("saveStatus").textContent = "Saving...";
-  saving = api("/api/doc", { method: "PUT", json: { side: state.side, kind: state.kind, id: state.id, body, title, base: state.doc.modified } })
-    .then((res) => { state.doc.body = body; state.doc.title = title; state.doc.modified = res.modified; $("saveStatus").textContent = "Saved"; })
-    .catch((err) => { $("saveStatus").textContent = ""; toast(err.message); });
+  saving = api("/api/doc", { method: "PUT", json: { side: state.side, kind: state.kind, id: state.id, body, title, base: state.doc.modified, tidy } })
+    .then((res) => { state.doc.body = res.body ?? body; state.doc.title = title; state.doc.modified = res.modified; $("saveStatus").textContent = "Saved"; return true; })
+    .catch((err) => { $("saveStatus").textContent = ""; toast(err.message); return false; });
   return saving;
 }
 
-$("titleInput").addEventListener("input", () => { if (state.side === "k") return; clearTimeout(saveTimer); saveTimer = setTimeout(save, 900); });
+$("titleInput").addEventListener("input", () => { clearTimeout(saveTimer); saveTimer = setTimeout(save, 900); });
 // The suggestions waiting on this document, as stretches of the text for the editor to underline.
 function editorMarks() {
   const body = (state.doc && state.doc.body) || "";
@@ -827,14 +800,27 @@ function editorMarks() {
 }
 
 // Lowering the keyboard or tapping away ends typing. Not when the focus went to the formatting
-// buttons, the title, a suggestion's card, or a file picker the user opened from the bar.
-let holdEditingUntil = 0;
+// buttons, the title, a suggestion's card, or a file picker the writer opened from the bar.
+let holdEditingUntil = 0, placeBeforeBlur = null;
+// Capture before the editor's own blur handler hides syntax and changes line wrapping.
+$("mdsrc").addEventListener("blur", () => {
+  if (state.editing) {
+    placeBeforeBlur = editViewport.place || captureReadingPlace();
+    editViewport.frozen = true;
+  }
+}, true);
+$("mdsrc").addEventListener("focusin", () => {
+  placeBeforeBlur = null; editViewport.frozen = false; scheduleViewportCapture();
+});
 function maybeStopEditing() {
+  const place = state.editing ? placeBeforeBlur || editViewport.place || captureReadingPlace() : null;
+  placeBeforeBlur = null;
+  cancelEditPosition();
   setTimeout(() => {
     if (!state.editing || Date.now() < holdEditingUntil) return;
     const a = document.activeElement;
     if (ed().hasFocus() || $("mdsrc").contains(a) || a === $("titleInput") || $("toolbar").contains(a) || !$("sugPop").hidden) return;
-    stopEditing();
+    stopEditing(place);
   }, 250);
 }
 $("mdsrc").addEventListener("focusout", maybeStopEditing);
@@ -842,57 +828,165 @@ $("mdsrc").addEventListener("focusout", maybeStopEditing);
 ["pointerdown", "mousedown"].forEach((t) => $("mdsrc").addEventListener(t, (e) => { if (e.target.closest(".edit")) e.preventDefault(); }, true));
 $("titleInput").addEventListener("blur", maybeStopEditing);
 
-// Back to reading at the same place the user was editing.
+// Capture the VIEWPORT, never the selection. These positions belong to one editor
+// document and map through its transactions; they do not identify paragraphs permanently.
+let editViewport = {place: null, frozen: false, height: 0, opening: false};
+let captureFrame = 0;
+function editorGlyph(pos) {
+  const e = ed(), point = e.view.domAtPos(pos);
+  if (point.node.nodeType === Node.TEXT_NODE && point.node.length) {
+    const offset = Math.min(point.offset, point.node.length - 1);
+    const range = document.createRange();
+    range.setStart(point.node, offset); range.setEnd(point.node, offset + 1);
+    const rect = range.getBoundingClientRect();
+    if (rect.height) return rect;
+  }
+  return e.view.coordsAtPos(pos);
+}
+function captureReadingPlace() {
+  const e = ed(), vv = window.visualViewport, bounds = $("docScroll").getBoundingClientRect();
+  const top = Math.max(bounds.top, vv?.offsetTop || 0, $("docBars").getBoundingClientRect().bottom) + 8;
+  const bottom = Math.min(bounds.bottom, (vv?.offsetTop || 0) + (vv?.height || innerHeight)) - 8;
+  // CodeMirror only draws the nearby lines. Scan those visible glyphs, ignoring
+  // suggestion controls and syntax widgets, instead of walking the entire essay.
+  for (const line of e.view.contentDOM.querySelectorAll('.cm-line')) {
+    const bounds = line.getBoundingClientRect();
+    if (bounds.bottom <= top || bounds.top >= bottom) continue;
+    const walk = document.createTreeWalker(line, NodeFilter.SHOW_TEXT);
+    while (walk.nextNode()) {
+      const node = walk.currentNode;
+      if (node.parentElement.closest('.edit,.md-fold,.md-footref')) continue;
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      const nodeBounds = range.getBoundingClientRect();
+      if (nodeBounds.bottom <= top || nodeBounds.top >= bottom) continue;
+      // A single paragraph can be thousands of characters. Locate the visible
+      // wrapped line with logarithmic measurements, then inspect its first glyph.
+      let low = 0, high = node.length;
+      while (low < high) {
+        const mid = (low + high) >> 1;
+        range.setStart(node, mid); range.setEnd(node, mid + 1);
+        if (range.getBoundingClientRect().top < top) low = mid + 1; else high = mid;
+      }
+      for (let offset = low; offset < node.length; offset++) {
+        if (/\s/.test(node.data[offset])) continue;
+        range.setStart(node, offset); range.setEnd(node, offset + 1);
+        const rect = range.getBoundingClientRect();
+        if (rect.height && rect.top >= top && rect.bottom <= bottom) {
+          return {pos: e.view.posAtDOM(node, offset), doc: e.view.state.doc,
+            y: rect.top - (vv?.offsetTop || 0), scrollTop: $("docScroll").scrollTop};
+        }
+      }
+    }
+  }
+  return null;
+}
+function scheduleViewportCapture() {
+  if (captureFrame || !state.editing || editViewport.frozen || editViewport.opening) return;
+  captureFrame = requestAnimationFrame(() => {
+    captureFrame = 0;
+    if (!state.editing || editViewport.frozen || editViewport.opening || !ed().hasFocus()) return;
+    const height = window.visualViewport?.height || innerHeight;
+    if (height > editViewport.height + 8) { editViewport.frozen = true; return; }
+    editViewport.height = height;
+    editViewport.place = captureReadingPlace() || editViewport.place;
+  });
+}
+$("docScroll").addEventListener('scroll', scheduleViewportCapture, {passive: true});
+window.visualViewport?.addEventListener('resize', () => {
+  if (!state.editing) return;
+  const height = window.visualViewport.height;
+  // Native Done may resize before blur. Preserve the last stable view, not the
+  // browser's transient scroll to the old selection during keyboard dismissal.
+  if (!editViewport.opening && height > editViewport.height + 8) editViewport.frozen = true;
+  else { editViewport.height = height; scheduleViewportCapture(); }
+});
+for (const type of ['pointerdown', 'touchstart', 'wheel', 'beforeinput', 'keydown']) {
+  $("docScroll").addEventListener(type, () => {
+    if (!state.editing || stopping) return;
+    editViewport.frozen = false;
+    editViewport.height = window.visualViewport?.height || innerHeight;
+    scheduleViewportCapture();
+  }, {passive: true});
+}
+function readingPlaceRange(place) {
+  // Reject stale maps. Never apply a source offset to a different document revision.
+  if (!place || !readingMap || place.doc?.toString() !== readingMap.source) return null;
+  return readingMap.toDOM(place.pos);
+}
+
+// Follow actual keyboard geometry changes. Yield as soon as the writer touches or scrolls the page.
+let cancelReadingPosition = () => {}, readingTransition = false;
+function holdReadingPlace(range, y) {
+  cancelReadingPosition();
+  readingTransition = true;
+  const scroller = $("docScroll"), vv = window.visualViewport;
+  let frame = 0, stopped = false;
+  const align = () => {
+    frame = 0;
+    if (stopped || state.editing || !range.startContainer.isConnected) return;
+    const r = range.getBoundingClientRect(), viewportTop = vv ? vv.offsetTop : 0;
+    const bounds = scroller.getBoundingClientRect();
+    const wanted = Math.max(bounds.top + 8, Math.min(viewportTop + y,
+      Math.min(bounds.bottom, viewportTop + (vv ? vv.height : innerHeight)) - r.height - 8));
+    const delta = r.top - wanted;
+    if (Math.abs(delta) > 1) scroller.scrollTop += delta;
+  };
+  const schedule = () => { if (!stopped && !frame) frame = requestAnimationFrame(align); };
+  const stop = () => {
+    stopped = true; readingTransition = false; cancelAnimationFrame(frame); clearTimeout(deadline);
+    if (vv) { vv.removeEventListener("resize", schedule); vv.removeEventListener("scroll", schedule); }
+    window.removeEventListener("resize", schedule); window.removeEventListener("scroll", schedule);
+    scroller.removeEventListener("scroll", schedule); art.removeEventListener("load", schedule, true);
+    for (const type of ["touchstart", "pointerdown", "wheel", "keydown"]) document.removeEventListener(type, stop, true);
+  };
+  const deadline = setTimeout(stop, 2000);
+  if (vv) { vv.addEventListener("resize", schedule); vv.addEventListener("scroll", schedule); }
+  window.addEventListener("resize", schedule); window.addEventListener("scroll", schedule, { passive: true });
+  scroller.addEventListener("scroll", schedule, { passive: true }); art.addEventListener("load", schedule, true);
+  for (const type of ["touchstart", "pointerdown", "wheel", "keydown"]) document.addEventListener(type, stop, { capture: true, passive: true });
+  cancelReadingPosition = stop;
+  align();
+}
+
 let stopping = false;
-async function stopEditing() {
+async function stopEditing(place) {
   if (!state.editing || stopping) return;
   stopping = true;
-  try { await backToReading(); } finally { stopping = false; }
+  const current = place || (editViewport.frozen ? editViewport.place : captureReadingPlace()) || editViewport.place;
+  editViewport.frozen = true;
+  try { await backToReading(current); } finally { stopping = false; }
 }
-async function backToReading() {
-  // The first line that starts on the screen, and how far down it sits, so reading keeps the same spot.
-  // The line the user was typing in, if it's on screen (suggestions shown in the reading view change
-  // how much room the paragraphs above take); otherwise the first line on the screen.
-  const top = $("docScroll").scrollTop - $("mdsrc").offsetTop, bottom = top + $("docScroll").clientHeight;
-  const cursorLine = ed().lineStartAtCursor();
-  const cursorTop = ed().topOf(cursorLine);
-  const at = ed().cursorText().line.trim() && cursorTop >= top && cursorTop < bottom - 40 ? cursorLine : ed().firstLineAt(top);
-  const snippet = ed().value.slice(at, at + 160).split("\n")[0];
-  const lineOffset = $("mdsrc").offsetTop + ed().topOf(at) - $("docScroll").scrollTop;
-  // Where that line is on the screen; the formatting bar going away moves the text area up.
-  const lineScreenY = $("docScroll").getBoundingClientRect().top + lineOffset;
+async function backToReading(place) {
+  const scroller = $("docScroll");
+  const scrollTop = place?.scrollTop ?? scroller.scrollTop;
+  cancelEditPosition();
   holdBars();
-  // The editor stays on screen while the text is saved and (only if it changed) drawn again;
-  // then the page replaces it already at the same spot, all before the screen updates.
   clearTimeout(saveTimer);
-  await save();
+  closeNoteCard();
+  if (saving) await saving;
+  if (await save(false) === false) {
+    editViewport.frozen = false;
+    return;
+  }
   let data = null;
   if (pendingRefresh || drawnAs !== state.doc.title + "\n" + state.doc.body) {
     try { data = await api("/api/doc?" + docQuery()); pendingRefresh = false; } catch { /* the page as last drawn */ }
   }
   if (!state.editing) return;
   state.editing = false;
+  // Put the reading page into layout BEFORE removing the editor. If both are hidden,
+  // a keyboard/focus layout pass can collapse the scroll range and clamp scrollTop to zero.
+  if (data) showDoc(data);
+  art.hidden = false;
   $("titleInput").hidden = true;
   $("mdsrc").hidden = true;
   document.body.classList.remove("editing");
-  if (data) showDoc(data);
-  art.hidden = false;
-  // Skip a half-cut first word and any formatting-only lines, then look for the next few words.
-  const want = squash(snippet.replace(/^[#>*\-\s]+/, "")).split(" ").filter(Boolean).slice(0, 5).join(" ");
-  // Their own words in each paragraph: suggested new words and the buttons left out.
-  const own = (b) => { const c = b.cloneNode(true); c.querySelectorAll("ins.sug, sup, .edit-acts").forEach((x) => x.remove()); return squash(c.textContent); };
-  const block = want && [...art.querySelectorAll("p, li, h1, h2, h3, h4, blockquote, figcaption, td")].find((b) => own(b).includes(want));
-  if (!block) { reportScreen(); return; }
-  const scroller = $("docScroll");
-  const align = () => { scroller.scrollTop += block.getBoundingClientRect().top - lineScreenY; };
-  align();
-  // Pictures above it that finish loading afterwards would push it down: keep it in place until the user scrolls.
-  const follow = () => align();
-  art.addEventListener("load", follow, true);
-  const stop = () => art.removeEventListener("load", follow, true);
-  scroller.addEventListener("touchstart", stop, { once: true, passive: true });
-  scroller.addEventListener("wheel", stop, { once: true, passive: true });
-  setTimeout(stop, 2000);
+  // Always restore a distance fallback, even when formatting or changed suggestions
+  // prevent the precise text match. Losing an anchor must never mean returning to the top.
+  scroller.scrollTop = scrollTop;
+  const range = readingPlaceRange(place);
+  if (range) holdReadingPlace(range, place.y);
   reportScreen();
 }
 
@@ -994,7 +1088,7 @@ $("restoreBtn").onclick = async () => {
 
 // --- full screen and tucking bars away on a phone -----------------------------
 // On a phone the bars float over the top of the document and slide away over it, so the text
-// only ever moves with their finger. The top of what the user can see is the bottom of the bars.
+// only ever moves with their finger. The top of what the writer can see is the bottom of the bars.
 const visibleTop = () => Math.max($("docScroll").getBoundingClientRect().top, $("docBars").getBoundingClientRect().bottom);
 $("fullBtn").onclick = () => document.body.classList.add("full");
 $("exitFull").onclick = () => document.body.classList.remove("full");
@@ -1012,7 +1106,7 @@ $("docScroll").addEventListener("scroll", (e) => {
 });
 
 // --- suggested edits ----------------------------------------------------------
-function scopeChanged() { if (suggesting) return; $("sugBtn").textContent = anchor >= 0 || pickedFig ? "Suggest edits here" : "Suggest edits"; }
+function scopeChanged() { if (thinkingView.split) thinkingPointing = pointing(); thinkingView.updateSelection(thinkingView.active ? thinkingPointing : pointing()); if (suggesting) return; $("sugBtn").textContent = anchor >= 0 || pickedFig ? "Suggest edits here" : "Suggest edits"; }
 
 let suggesting = false;
 function setSuggesting(on) {
@@ -1033,18 +1127,34 @@ $("sugBtn").onclick = async () => {
   } catch (err) { setSuggesting(false); toast(err.message); }
 };
 
-const KIND_LABEL = { chat: "From your chat", ai: "Sounds like AI", concrete: "Make it concrete", landing: "Land it", rhythm: "Rhythm", trim: "Trim" };
+const KIND_LABEL = { chat: "From your chat", ai: "Sounds like AI", concrete: "Make it concrete", landing: "Land it", rhythm: "Rhythm", trim: "Trim",
+  cut: "Cut", argument: "Argument", structure: "Structure", pacing: "Pacing", fresh: "Fresh words", voice: "Voice" };
 // Markdown in an edit's text, as it reads on the page.
 // Line markers (headings, lists, quotes) and footnote marks never show on the page as typed.
+// The same, keeping each note's marker (as a token the word diff treats as part of its word);
+// viewHtml then draws the tokens as the note's number, or + for a note the suggestion adds.
+const NOTE_TOKEN = /\uE000([^\uE001]*)\uE001/g;
+// Each marker is its own word to the diff (so a kept one reads as unchanged); the space that
+// makes it one is taken out again when it's drawn.
+const tokenLabels = [];
+const tokenOf = (label) => { let i = tokenLabels.indexOf(label); if (i < 0) i = tokenLabels.push(label) - 1; return ` \uE000${i}\uE001`; };
+const mdView = (md) => mdText(String(md).replace(/\[\^([^\]\s]+)\](?!:)/g, (_, l) => tokenOf(l)));
+const tightNotes = (h) => h.replace(/\s+((?:<\/?(?:del|ins)[^>]*>)*<sup class="fn)/g, "$1");
+function viewHtml(text) {
+  const nums = noteNumbers();
+  return tightNotes(esc(text).replace(NOTE_TOKEN, (_, i) => {
+    const label = tokenLabels[+i], n = nums.get(label);
+    return `<sup class="fn${n ? "" : " proposed"}" data-fn="${esc(label)}">${n || "+"}</sup>`;
+  }));
+}
 const mdText = (md) => md.replace(/^[ \t]*(#{1,6}[ \t]+|>[ \t]?|[-*+][ \t]+|\d+\.[ \t]+)/gm, "").replace(/\[\^[^\]\s]+\]/g, "").replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/(\*\*|__|\*|_|`)/g, "");
 
 // Each suggested edit sits in the text itself: the old words struck through, the new ones after,
 // and a tick and a cross to accept or skip right there. Tapping the edit opens its details:
-// why, the other options, and the line of theirs it's based on.
+// why, the other options, and the line of the writer's it's based on.
 const CHECK = '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12.5l5 5L20 6.5"/></svg>';
 const PENCIL = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M14 6l4 4"/></svg>';
 const CROSS = '<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>';
-const chosenOption = {};
 
 // Where each suggestion sits in their text (`body`): suggestions touching the same words become one
 // spot with all of them as ideas. Those without words are additions; those whose words aren't
@@ -1052,7 +1162,7 @@ const chosenOption = {};
 // A chat change that only adds: it keeps the words it's attached to (`find`) and puts new words
 // before or after them. {where, sep, added} (`sep` is what goes between), or null.
 function additionOf(s, rep = s.replace || "") {
-  if (s.source !== "chat" || !s.find || rep.length <= s.find.length) return null;
+  if (!whole(s) || !s.find || rep.length <= s.find.length) return null;
   if (rep.startsWith(s.find)) {
     const rest = rep.slice(s.find.length), sep = rest.match(/^\s*/)[0];
     return { where: "after", sep, added: rest.slice(sep.length) };
@@ -1063,17 +1173,20 @@ function additionOf(s, rep = s.replace || "") {
   }
   return null;
 }
-// A chat change the size of paragraphs is shown as a block of its own: "replace" (its paragraphs
-// crossed out, the new ones under them), or "after"/"before" (new paragraphs, nothing crossed out).
+// Whole-text changes: the chat's, and the editor's read of the whole piece (cuts and moves of any
+// size, one replacement each). Replacements use the same inline diff at every size.
+function whole(s) { return s.source === "chat" || s.source === "editor"; }
+function wholeLabel(s) { return s.source === "editor" ? "Editor · " + (KIND_LABEL[s.kind] || "Edit") : "From your chat"; }
+// Only standalone paragraph additions need a separate block. Revisions belong in place.
 function blockKind(s) {
-  if (s.source !== "chat" || !s.find) return null;
+  if (!whole(s) || !s.find) return null;
   const add = additionOf(s);
   if (add) return add.sep.includes("\n") ? add.where : null;
-  return s.find.includes("\n") || (s.replace || "").includes("\n") ? "replace" : null;
+  return null;
 }
 // What a chat change puts in, without the words it's attached to when it only adds.
 function newPart(s, rep = s.replace || "") { const add = additionOf(s, rep); return add ? add.added : rep; }
-// Its full text from the new part the user may have changed in the card.
+// Its full text from the new part the writer may have changed in the card.
 function fullText(s, part) {
   const add = additionOf(s);
   return !add ? part : add.where === "after" ? s.find + add.sep + part : part + add.sep + s.find;
@@ -1082,8 +1195,16 @@ function fullText(s, part) {
 function blockHtml(md) {
   return md.trim().split(/\n\s*\n/).filter(Boolean).map((chunk) => {
     const h = chunk.match(/^(#{1,4})\s+([\s\S]*)$/);
-    if (h) return `<h${h[1].length}>${esc(mdText(h[2]))}</h${h[1].length}>`;
-    return `<p>${esc(mdText(chunk.replace(/^(>|[-*+]|\d+\.)\s+/gm, ""))).replace(/\n/g, "<br>")}</p>`;
+    if (h) return `<h${h[1].length}>${viewHtml(mdView(h[2]))}</h${h[1].length}>`;
+    const lines = chunk.split("\n");
+    const items = lines.map((line) => line.match(/^\s*([-*+]|\d+\.)\s+(.*)$/));
+    if (items.every(Boolean)) {
+      const ordered = /^\d/.test(items[0][1]), tag = ordered ? "ol" : "ul";
+      const start = ordered ? ` start="${parseInt(items[0][1], 10)}"` : "";
+      return `<${tag}${start}>${items.map((item) => `<li>${viewHtml(mdView(item[2]))}</li>`).join("")}</${tag}>`;
+    }
+    if (lines.every((line) => /^>\s?/.test(line))) return `<blockquote>${viewHtml(mdView(lines.map((line) => line.replace(/^>\s?/, "")).join("\n"))).replace(/\n/g, "<br>")}</blockquote>`;
+    return `<p>${viewHtml(mdView(chunk.replace(/^(>|[-*+]|\d+\.)\s+/gm, ""))).replace(/\n/g, "<br>")}</p>`;
   }).join("");
 }
 
@@ -1091,6 +1212,7 @@ function suggestionSpots(body) {
   const list = [...((state.doc && state.doc.suggestions) || [])].sort((x, y) => (y.at || 0) - (x.at || 0));
   const spots = [], strays = [], additions = [], blocks = [];
   for (const s of list) {
+    if (noteOfSuggestion(s, body)) continue;  // shown in that note's card
     if (!s.find) { additions.push(s); continue; }
     if (blockKind(s)) { if (body.includes(s.find)) blocks.push(s); else strays.push(s); continue; }
     const at = body.indexOf(s.find);
@@ -1104,7 +1226,9 @@ function suggestionSpots(body) {
     else groups.push({ start: p.at, end: p.end, items: [p.s] });
   }
   for (const g of groups) {
-    g.single = g.items.length === 1 && (g.items[0].source === "chat" || piecesFor(g.items).length < 2);
+    // Alternatives inside one suggestion belong in its card. Only independent
+    // suggestions that overlap need the combine-changes interface.
+    g.single = g.items.length === 1;
     if (!g.single) g.items.sort((x, y) => (y.at || 0) - (x.at || 0));
     g.union = body.slice(g.start, g.end);
     g.key = g.items.map((x) => x.id).sort().join(",");
@@ -1134,11 +1258,11 @@ function showSuggestions() {
   for (const s of additions) placeEdit(s, null);
   for (const g of groups) {
     if (g.single) {
-      const range = findText(art, mdText(g.items[0].find));
+      const range = findText(art, mdText(g.items[0].find), g.items[0].find);
       if (range) placeEdit(g.items[0], range); else strays.push(g.items[0]);
       continue;
     }
-    const range = findText(art, mdText(g.union));
+    const range = findText(art, mdText(g.union), g.union);
     if (range) placeGroup(g.items, g.union, range); else strays.push(...g.items);
   }
   if (reopenFor && !state.editing) {
@@ -1174,7 +1298,7 @@ function showSuggestions() {
 
 // --- several suggestions for the same words ------------------------------------------
 // Every change offered for the spot is its own switch: the chat's changes, each small fix, each
-// rewrite. The user turns on the ones the user wants; they're combined in the order the user chose them.
+// rewrite. The writer turns on the ones the writer wants; they're combined in the order the writer chose them.
 const groupOn = {}, groupText = {};
 
 function piecesFor(items) {
@@ -1183,10 +1307,10 @@ function piecesFor(items) {
     const k = find + "\u0000" + rep;
     if (!find || find === rep || seen.has(k)) return;
     seen.add(k);
-    pieces.push({ sid: s.id, label, find, rep, why: s.why || "", chat: s.source === "chat" });
+    pieces.push({ sid: s.id, label, find, rep, why: s.why || "", chat: whole(s) });
   };
   for (const s of items) {
-    if (s.source === "chat") { add(s, "From your chat", s.find, s.replace || ""); continue; }
+    if (whole(s)) { add(s, wholeLabel(s), s.find, s.replace || ""); continue; }
     const label = KIND_LABEL[s.kind] || "Edit";
     smallOf(s).forEach((f) => add(s, label + " · small fix", f.from, f.to));
     rewritesOf(s).forEach((r) => add(s, label + " · rewrite", s.find, r));
@@ -1194,7 +1318,7 @@ function piecesFor(items) {
   return pieces;
 }
 
-// The stretch with the switched-on pieces combined word by word, in the order the user switched them
+// The stretch with the switched-on pieces combined word by word, in the order the writer switched them
 // on: each piece's changed words go in, and where two change the same words the later one wins.
 // `applied` is the pieces with words still in; `covered` the ones switched on but wholly replaced.
 function composeGroup(union, pieces, on) {
@@ -1269,7 +1393,7 @@ function placeGroup(items, union, range) {
 
 function openGroupCard(items, union, pieces, wrap, key) {
   const pop = $("sugPop");
-  const notes = items.filter((s) => s.source !== "chat" && !smallOf(s).length && !rewritesOf(s).length && s.why);
+  const notes = items.filter((s) => !whole(s) && !smallOf(s).length && !rewritesOf(s).length && s.why);
   const shownWhy = new Set();
   pop.className = "sug-pop sheet";
   pop.innerHTML = `<div class="kind-label">${pieces.length} suggestions</div>`
@@ -1359,7 +1483,7 @@ function reopenInEditor() {
   const spot = [...$("mdsrc").querySelectorAll(".edit.group")].find((w) => w.dataset.sid.split(",").some((id) => ids.includes(id)));
   if (spot) setTimeout(() => spot.querySelector(".vtext").click(), 0);
 }
-// Before a suggestion changes the file, what the user has typed is saved first.
+// Before a suggestion changes the file, what the writer's typed is saved first.
 async function saveTyping() {
   if (!state.editing) return;
   cancelEditPosition();
@@ -1387,15 +1511,32 @@ async function skipGroup(items) {
 // ones as a block of their own under them (or above, for "before").
 const BLOCKS = "p, li, h1, h2, h3, h4, blockquote, figcaption, td";
 function placeBlock(s, kind) {
-  const range = findText(art, mdText(s.find));
+  const range = findText(art, mdText(s.find), s.find);
   if (!range) return false;
   const covered = [...art.querySelectorAll(BLOCKS)].filter((b) => !b.closest(".edit") && range.intersectsNode(b));
   if (!covered.length) return false;
   const top = (b) => { while (b.parentElement && b.parentElement !== art) b = b.parentElement; return b; };
   const wrap = blockEdit(s, kind);
-  if (kind === "replace") { covered.forEach((b) => b.classList.add("sug-old")); wrap.dataset.covers = "1"; }
+  if (kind === "replace") { markDeletedRange(range); wrap.dataset.covers = "1"; }
   if (kind === "before") top(covered[0]).before(wrap); else top(covered[covered.length - 1]).after(wrap);
   return true;
+}
+// Strike only the selected characters, even when a replacement adds paragraphs.
+// Keep the existing paragraph and formatting nodes in place.
+function markDeletedRange(range) {
+  const walk = document.createTreeWalker(art, NodeFilter.SHOW_TEXT), parts = [];
+  while (walk.nextNode()) {
+    const node = walk.currentNode;
+    if (!range.intersectsNode(node) || node.parentElement.closest(".edit, .stray")) continue;
+    const start = node === range.startContainer ? range.startOffset : 0;
+    const end = node === range.endContainer ? range.endOffset : node.length;
+    if (end > start) parts.push({node, start, end});
+  }
+  for (const {node, start, end} of parts.reverse()) {
+    const part = document.createRange(); part.setStart(node, start); part.setEnd(node, end);
+    const deleted = document.createElement("del"); deleted.className = "sug-old";
+    part.surroundContents(deleted);
+  }
 }
 function blockEdit(s, kind) {
   const wrap = document.createElement("div");
@@ -1403,151 +1544,50 @@ function blockEdit(s, kind) {
   wrap.dataset.sid = s.id;
   const ins = document.createElement("ins");
   ins.className = "sug block";
-  ins.innerHTML = blockHtml(newPart(s));
   wrap.append(ins);
+  updateSuggestionPreview(s, wrap, cardText[s.id] ?? startText(s));
   const acts = document.createElement("span");
   acts.className = "edit-acts";
   acts.innerHTML = `<button class="edit-btn ok" title="Accept">${CHECK}</button><button class="edit-btn no" title="Skip">${CROSS}</button>`;
   wrap.append(acts);
-  acts.querySelector(".ok").addEventListener("click", (e) => { e.stopPropagation(); decide(s.id, "accept", 0); });
+  acts.querySelector(".ok").addEventListener("click", (e) => { e.stopPropagation(); acceptText(s); });
   acts.querySelector(".no").addEventListener("click", (e) => { e.stopPropagation(); decide(s.id, "skip"); });
   wrap.addEventListener("click", (e) => { if (!e.target.closest(".edit-btn")) { e.stopPropagation(); openPop(s, wrap); } });
   return wrap;
 }
 
 function placeEdit(s, range, box) {
-  const fromChat = s.source === "chat";
-  const options = fromChat ? [s.replace || ""] : s.options && s.options.length ? s.options : (s.replace ? [s.replace] : []);
-  const flag = !fromChat && options.length === 0;
+  const flag = !smallOf(s).length && !rewritesOf(s).length;
   const block = !s.find || !range;
   const wrap = document.createElement(block ? "div" : "span");
-  wrap.className = "edit" + (flag ? " flag" : "") + (fromChat ? " chat" : "") + (block ? " append" : "");
+  wrap.className = "edit vedit" + (flag ? " flag" : "") + (whole(s) ? " chat" : "") + (block ? " append" : "");
   wrap.dataset.sid = s.id;
-  const put = () => {
-    if (range) range.insertNode(wrap);
-    else if (box) box.append(wrap);
-    else { const footnotes = art.querySelector(".footnote"); footnotes ? footnotes.before(wrap) : art.append(wrap); }
-  };
-  if (!fromChat && s.find) {
-    // A voice edit: the changed words crossed out and the new ones after them, a tick and a
-    // cross, and tapping it opens the card. What the card says it will read shows here as it changes.
-    wrap.classList.add("vedit");
-    if (range) range.deleteContents();
-    put();
-    const text = document.createElement("span");
-    text.className = "vtext";
-    wrap.append(text);
-    if (cardText[s.id] === undefined) cardText[s.id] = startText(s);
-    // A note only the user can act on (no wording offered): their sentence highlighted, until the user types one.
-    if (flag && cardText[s.id] === s.find) text.innerHTML = `<mark class="sug">${esc(mdText(s.find))}</mark>`;
-    else showDiff(text, s.find, cardText[s.id]);
-    const acts = document.createElement("span");
-    acts.className = "edit-acts";
-    acts.innerHTML = (flag ? "" : `<button class="edit-btn ok" title="Accept">${CHECK}</button>`) + `<button class="edit-btn no" title="${flag ? "Got it" : "Skip"}">${CROSS}</button>`;
-    wrap.append(acts);
-    acts.querySelector(".ok")?.addEventListener("click", (e) => { e.stopPropagation(); acceptText(s); });
-    acts.querySelector(".no").addEventListener("click", (e) => { e.stopPropagation(); decide(s.id, "skip"); });
-    wrap.addEventListener("click", (e) => { if (!e.target.closest(".edit-btn")) { e.stopPropagation(); openCard(s, wrap); } });
-    return;
-  }
-  // An addition keeps the words it's attached to as they are and only shows the new ones.
-  const addition = range ? additionOf(s, options[chosenOption[s.id] || 0]) : null;
-  if (addition) {
-    const original = range.extractContents();
-    put();
-    wrap.append(original);
-  } else if (s.find) {
-    const old = document.createElement(flag ? "mark" : "del");
-    old.className = "sug";
-    if (range) old.append(range.extractContents()); else old.textContent = mdText(s.find);
-    put();
-    wrap.append(old);
-  } else put();  // an addition at the end: shown where it would go, below the last paragraph
-  if (!flag && options[0]) {
-    const ins = document.createElement("ins");
-    ins.className = "sug";
-    const replacement = options[chosenOption[s.id] || 0];
-    ins.textContent = mdText(addition ? (addition.where === "after" ? addition.sep + addition.added : addition.added + addition.sep) : replacement);
-    if (addition) ins.style.whiteSpace = "pre-wrap";
-    if (addition && addition.where === "before") wrap.prepend(ins); else wrap.append(ins);
-  }
+  if (range) { range.deleteContents(); range.insertNode(wrap); }
+  else if (box) box.append(wrap);
+  else { const footnotes = art.querySelector(".footnote"); footnotes ? footnotes.before(wrap) : art.append(wrap); }
+  const text = document.createElement("span");
+  text.className = "vtext";
+  wrap.append(text);
+  if (cardText[s.id] === undefined) cardText[s.id] = startText(s);
+  if (flag && cardText[s.id] === s.find) text.innerHTML = `<mark class="sug">${esc(mdText(s.find))}</mark>`;
+  else showDiff(text, s.find, cardText[s.id]);
   const acts = document.createElement("span");
   acts.className = "edit-acts";
-  acts.innerHTML = flag
-    ? `<button class="edit-btn no" title="Got it">${CROSS}</button>`
-    : `<button class="edit-btn ok" title="Accept">${CHECK}</button><button class="edit-btn no" title="Skip">${CROSS}</button>`;
+  acts.innerHTML = (flag ? "" : `<button class="edit-btn ok" title="Accept">${CHECK}</button>`) + `<button class="edit-btn no" title="${flag ? "Got it" : "Skip"}">${CROSS}</button>`;
   wrap.append(acts);
-  acts.querySelector(".ok")?.addEventListener("click", (e) => { e.stopPropagation(); decide(s.id, "accept", chosenOption[s.id] || 0); });
+  acts.querySelector(".ok")?.addEventListener("click", (e) => { e.stopPropagation(); acceptText(s); });
   acts.querySelector(".no").addEventListener("click", (e) => { e.stopPropagation(); decide(s.id, "skip"); });
   wrap.addEventListener("click", (e) => { if (!e.target.closest(".edit-btn")) { e.stopPropagation(); openPop(s, wrap); } });
 }
 
-function openPop(s, wrap) {
-  const pop = $("sugPop");
-  pop.className = "sug-pop";
-  pop.style.bottom = ""; pop.style.maxHeight = "";
-  const options = s.source === "chat" ? [s.replace || ""] : s.options && s.options.length ? s.options : (s.replace ? [s.replace] : []);
-  const flag = s.source !== "chat" && options.length === 0;
-  const label = KIND_LABEL[s.kind] || "Edit";
-  pop.innerHTML = `<div class="kind-label${s.source === "chat" ? " chat" : ""}">${label}</div><div class="why">${esc(s.why || "")}</div>`
-    + (options.length > 1 ? `<div class="opts">${options.map((o, i) => `<button class="opt${i === (chosenOption[s.id] || 0) ? " on" : ""}" data-i="${i}">${esc(mdText(o))}</button>`).join("")}</div>` : "")
-    + (s.quote ? `<div class="src">Like when you wrote: “${esc(s.quote)}”${s.source_title ? " — " + esc(s.source_title) : ""}</div>` : "")
-    + `<div class="acts">${flag ? `<button class="btn" data-act="skip">Got it</button>` : `<button class="btn primary" data-act="accept">Accept</button><button class="btn" data-act="skip">Skip</button>`}<button class="btn icon pencil" data-act="own" title="Change it before accepting">${PENCIL}</button></div>`;
-  pop.querySelectorAll(".opt").forEach((b) => (b.onclick = () => {
-    chosenOption[s.id] = +b.dataset.i;
-    pop.querySelectorAll(".opt").forEach((x) => x.classList.toggle("on", x === b));
-    const ins = wrap.querySelector("ins");
-    if (ins) ins.textContent = mdText(options[chosenOption[s.id]]);
-    place(pop, wrap);
-  }));
-  pop.querySelector('[data-act="skip"]').onclick = () => decide(s.id, "skip");
-  const accept = pop.querySelector('[data-act="accept"]');
-  if (accept) accept.onclick = () => decide(s.id, "accept", chosenOption[s.id] || 0);
-  // Change the suggestion in their own words first: the chosen option (or, for a note, their
-  // original line) becomes a text box, and Accept puts in whatever it says.
-  const own = (focus) => {
-    const choice = chosenOption[s.id] || 0;
-    const box = document.createElement("textarea");
-    box.className = "own";
-    box.value = flag ? s.find : s.source === "chat" ? newPart(s, options[choice]) : options[choice];
-    pop.querySelector(".opts")?.remove();
-    pop.querySelector(".why").after(box);
-    const fit = () => { box.style.height = "auto"; box.style.height = box.scrollHeight + 2 + "px"; };
-    let ins = wrap.querySelector("ins");
-    if (!ins) { ins = document.createElement("ins"); ins.className = "sug"; wrap.querySelector(".edit-acts").before(ins); }
-    const add = additionOf(s, options[choice]);
-    const show = () => {
-      if (ins.classList.contains("block")) ins.innerHTML = blockHtml(box.value);
-      else ins.textContent = mdText(add ? (add.where === "after" ? add.sep + box.value : box.value + add.sep) : box.value);
-    };
-    box.oninput = () => { show(); fit(); };
-    // Opened this way from the start, it keeps Skip; opened with the pencil, Cancel puts it back.
-    pop.querySelector(".acts").innerHTML = `<button class="btn primary" data-act="accept">Accept</button>` + (focus ? `<button class="btn" data-act="cancel">Cancel</button>` : `<button class="btn" data-act="skip">Skip</button>`);
-    pop.querySelector('[data-act="accept"]').onclick = () => decide(s.id, "accept", choice, s.source === "chat" ? fullText(s, box.value) : box.value);
-    if (focus) pop.querySelector('[data-act="cancel"]').onclick = () => { closePop(); showSuggestionsAgain(); };
-    else pop.querySelector('[data-act="skip"]').onclick = () => decide(s.id, "skip");
-    fit();
-    if (focus) {
-      box.focus({ preventScroll: true });
-      box.setSelectionRange(box.value.length, box.value.length);
-    }
-    box.onfocus = () => setTimeout(() => place(pop, wrap), 350);
-    place(pop, wrap);
-    if (window.visualViewport) visualViewport.addEventListener("resize", () => { if (!pop.hidden) place(pop, wrap); }, { once: true });
-  };
-  pop.querySelector('[data-act="own"]').onclick = () => own(true);
-  document.querySelectorAll(".edit.open").forEach((x) => x.classList.remove("open"));
-  wrap.classList.add("open");
-  pop.hidden = false;
-  place(pop, wrap);
-  // A change from the chat opens ready to edit: the user almost always reworks it before accepting.
-  if (s.source === "chat") own(false);
-}
+// Every suggestion source opens the same review card, including additions and older saved edits.
+function openPop(s, wrap) { openCard(s, wrap); }
 
-// What each voice edit will put in, as the user shapes it in the card (kept until the user decides).
-const cardText = {};
+// What each voice edit will put in, as the writer shapes it in the card (kept until the writer decides).
+const cardText = {}, cardSelection = {};
 const smallOf = (s) => s.small || [];
-const rewritesOf = (s) => (s.small ? s.rewrites || [] : s.options || []);
+const rewritesOf = (s) => s.small ? s.rewrites || [] :
+  Array.isArray(s.options) ? s.options : typeof s.replace === "string" ? [s.replace] : [];
 function startText(s) {
   const small = smallOf(s);
   if (small.length) return small.reduce((t, f) => t.replace(f.from, f.to), s.find);
@@ -1555,7 +1595,8 @@ function startText(s) {
 }
 function acceptText(s) {
   const text = cardText[s.id] ?? startText(s);
-  return text === s.find ? decide(s.id, "skip") : decide(s.id, "accept", 0, text);
+  if (text === s.find) { toast("Original preview only. Select a change to accept, or Skip to dismiss it."); return; }
+  return decide(s.id, "accept", 0, text);
 }
 
 // Word by word: words that stay are plain, removed ones crossed out, new ones in green.
@@ -1577,61 +1618,82 @@ function wordDiff(a, b) {
   flush();
   return out;
 }
-function showDiff(el, from, to) { el.innerHTML = diffHtml(from, to); }
+function showDiff(el, from, to) {
+  el.style.whiteSpace = "pre-wrap";
+  el.innerHTML = diffHtml(from, to);
+}
 function diffHtml(from, to) {
-  return wordDiff(mdText(from), mdText(to)).map((p) => {
-    if (p.type === "same") return esc(p.text);
+  return wordDiff(mdView(from), mdView(to)).map((p) => {
+    if (p.type === "same") return viewHtml(p.text);
     const core = p.text.trimEnd(), trail = p.text.slice(core.length);
     const tag = p.type === "del" ? "del" : "ins";
-    return `<${tag} class="sug">${esc(core)}</${tag}>${esc(trail)}`;
-  }).join("");
+    return `<${tag} class="sug">${viewHtml(core)}</${tag}>${esc(trail)}`;
+  }).join("").replace(/\s+((?:<\/?(?:del|ins)[^>]*>)*<sup class="fn)/g, "$1");
 }
 
 // The card for a voice edit, at the bottom of the screen: why, what the sentence will read
 // (editable), the small fixes as switches that can be combined, and the fuller rewrites.
+function updateSuggestionPreview(s, wrap, text) {
+  const vtext = wrap.querySelector(".vtext");
+  if (vtext) showDiff(vtext, s.find, text);
+  else {
+    // Standalone additions leave their anchor in the essay; preview only the new block here.
+    const ins = wrap.querySelector("ins.sug.block");
+    if (ins) ins.innerHTML = text === s.find ? "" : blockHtml(newPart(s, text));
+  }
+}
+
 function openCard(s, wrap) {
   const pop = $("sugPop");
   const small = smallOf(s), rewrites = rewritesOf(s);
-  // Start from what's showing in the text: all small fixes on, or the first rewrite.
-  const on = small.map(() => true);
-  let rw = small.length ? -1 : 0;
-  const compose = () => (rw >= 0 ? rewrites[rw] : small.reduce((t, f, i) => (on[i] ? t.replace(f.from, f.to) : t), s.find));
+  const selection = cardSelection[s.id] ||= { on: small.map(() => true), rw: small.length ? -1 : rewrites.length ? 0 : -1 };
+  const compose = () => (selection.rw >= 0 ? rewrites[selection.rw] : small.reduce((t, f, i) => (selection.on[i] ? t.replace(f.from, f.to) : t), s.find));
   pop.className = "sug-pop sheet";
-  pop.innerHTML = `<div class="kind-label">${KIND_LABEL[s.kind] || "Edit"}</div><div class="why">${esc(s.why || "")}</div>`
-    + `<div class="sec">Will read</div><textarea class="own" rows="2"></textarea>`
-    + (small.length ? `<div class="sec">Small fixes</div><div class="fixes">${small.map((f, i) => `<button class="fix" data-i="${i}"><span class="box">${CHECK}</span><span><del>${esc(mdText(f.from))}</del> <span class="arrow">→</span> <ins>${esc(mdText(f.to)) || "<i>cut</i>"}</ins></span></button>`).join("")}</div>` : "")
-    + (rewrites.length ? `<div class="sec">${small.length ? "Or rewrite it" : "Rewrites"}</div><div class="opts">${rewrites.map((r, i) => `<button class="opt" data-r="${i}">${esc(mdText(r))}</button>`).join("")}</div>` : "")
+  pop.innerHTML = `<div class="kind-label">${whole(s) ? wholeLabel(s) : KIND_LABEL[s.kind] || "Edit"}</div><div class="why">${esc(s.why || "")}</div>`
+    + `<div class="sec preview-label">Will read</div><textarea class="own" rows="2" aria-label="Passage preview"></textarea>`
+    + (small.length || rewrites.length ? `<div class="preview-help">Uncheck to read the original. Previewing does not accept or reject a suggestion.</div>` : "")
+    + (small.length ? `<div class="sec">Small fixes</div><div class="fixes">${small.map((f, i) => `<button class="fix" data-i="${i}" role="checkbox" aria-checked="false"><span class="box">${CHECK}</span><span>${diffHtml(f.from, f.to)}</span></button>`).join("")}</div>` : "")
+    + (rewrites.length ? `<div class="sec">${small.length ? "Or rewrite it" : "Suggested wording"}</div><div class="opts">${rewrites.map((r, i) => `<button class="fix opt" data-r="${i}" role="checkbox" aria-checked="false"><span class="box">${CHECK}</span><span>${esc(mdText(r)) || "<i>Delete this passage</i>"}</span></button>`).join("")}</div>` : "")
     + (s.quote ? `<div class="src">Like when you wrote: “${esc(s.quote)}”${s.source_title ? " — " + esc(s.source_title) : ""}</div>` : "")
     + `<div class="acts"><button class="btn primary" data-act="accept">Accept</button><button class="btn" data-act="skip">${small.length || rewrites.length ? "Skip" : "Got it"}</button></div>`;
   const box = pop.querySelector(".own");
-  const fit = () => { box.style.height = "auto"; box.style.height = box.scrollHeight + 2 + "px"; };
-  const vtext = wrap.querySelector(".vtext");
-  const show = (t) => { cardText[s.id] = t; showDiff(vtext, s.find, t); };
-  const draw = (keep) => {
-    if (!keep) box.value = compose();
-    fit(); show(box.value);
-    pop.querySelectorAll(".fix").forEach((b) => b.classList.toggle("on", rw < 0 && on[+b.dataset.i]));
-    pop.querySelectorAll(".opt").forEach((b) => b.classList.toggle("on", rw === +b.dataset.r));
+  const draw = () => {
+    cardText[s.id] = box.value;
+    updateSuggestionPreview(s, wrap, box.value);
+    showNoteKeep(pop, s, box.value);
+    box.style.height = "auto"; box.style.height = box.scrollHeight + 2 + "px";
+    pop.querySelector(".preview-label").textContent = box.value === s.find ? "Original passage" : "Will read";
+    pop.querySelector('[data-act="accept"]').disabled = box.value === s.find;
+    pop.querySelectorAll("[data-i], [data-r]").forEach((b) => {
+      const on = b.dataset.r !== undefined ? selection.rw === +b.dataset.r : selection.rw < 0 && selection.on[+b.dataset.i];
+      b.classList.toggle("on", on); b.setAttribute("aria-checked", String(on));
+    });
   };
-  pop.querySelectorAll(".fix").forEach((b) => (b.onclick = () => { if (rw >= 0) rw = -1; else on[+b.dataset.i] = !on[+b.dataset.i]; draw(); }));
-  pop.querySelectorAll(".opt").forEach((b) => (b.onclick = () => { rw = rw === +b.dataset.r ? -1 : +b.dataset.r; draw(); }));
-  box.oninput = () => { fit(); show(box.value); };
+  pop.querySelectorAll("[data-i]").forEach((b) => (b.onclick = () => {
+    if (selection.rw >= 0) selection.rw = -1;
+    else selection.on[+b.dataset.i] = !selection.on[+b.dataset.i];
+    box.value = compose(); draw();
+  }));
+  pop.querySelectorAll("[data-r]").forEach((b) => (b.onclick = () => {
+    selection.rw = selection.rw === +b.dataset.r ? -1 : +b.dataset.r;
+    if (selection.rw < 0) selection.on.fill(false);
+    box.value = compose(); draw();
+  }));
+  box.oninput = () => { selection.rw = -1; selection.on.fill(false); draw(); };
   box.onfocus = () => { sitSheet(pop, wrap); setTimeout(() => sitSheet(pop, wrap), 350); };
   pop.querySelector('[data-act="accept"]').onclick = () => acceptText(s);
   pop.querySelector('[data-act="skip"]').onclick = () => decide(s.id, "skip");
   document.querySelectorAll(".edit.open").forEach((x) => x.classList.remove("open"));
   wrap.classList.add("open");
   pop.hidden = false;
-  // Reopening shows what the user left it at.
-  const kept = cardText[s.id];
+  box.value = cardText[s.id] ?? compose();
   draw();
-  if (kept !== undefined && kept !== box.value) { box.value = kept; draw(true); pop.querySelectorAll(".fix, .opt").forEach((b) => b.classList.remove("on")); }
   sitSheet(pop, wrap);
 }
 
 // Above the phone's keyboard when it's up, and scroll the sentence into view above the card.
-// While the user types in the card on a phone, the card takes the whole space above the keyboard
-// (the box the user is typing in at its top, the rest scrolling inside the card), so nothing the user is
+// While the writer types in the card on a phone, the card takes the whole space above the keyboard
+// (the box the writer's typing in at its top, the rest scrolling inside the card), so nothing the writer's
 // working on is under the keyboard.
 function sitSheet(pop, wrap) {
   const vv = window.visualViewport;
@@ -1654,7 +1716,7 @@ function sitSheet(pop, wrap) {
   if (r.bottom > cardTop - 12 || r.top < barBottom) scroller.scrollTop += r.top - Math.max(barBottom + 12, cardTop - 12 - r.height);
 }
 const resitSheet = () => {
-  const pop = $("sugPop"), wrap = document.querySelector(".edit.open");
+  const pop = $("sugPop"), wrap = document.querySelector(".edit.open, sup.open");
   if (!pop.hidden && pop.classList.contains("sheet") && wrap) sitSheet(pop, wrap);
 };
 // The keyboard opening resizes the visible area, and a phone also scrolls it to show the box.
@@ -1673,13 +1735,14 @@ function place(pop, target) {
 }
 
 function closePop() {
+  if ($("sugPop").classList.contains("note-card")) { closeNoteCard(); return; }
   const was = !$("sugPop").hidden;
   $("sugPop").hidden = true;
   document.querySelectorAll(".edit.open").forEach((x) => x.classList.remove("open"));
   if (was && pendingRefresh) setTimeout(refreshDoc, 0);
 }
 // Judged by where the tap landed when it happened: a button in the pop-up may have been redrawn since.
-document.addEventListener("click", (e) => { if (!e.composedPath().some((el) => el.id === "sugPop" || el.classList?.contains("edit"))) closePop(); });
+document.addEventListener("click", (e) => { if (!e.composedPath().some((el) => el.id === "sugPop" || el.classList?.contains("edit") || el.dataset?.fn)) closePop(); });
 $("docScroll").addEventListener("scroll", () => { if (!$("sugPop").classList.contains("sheet")) closePop(); }, { passive: true });
 
 // The top-level paragraph of the page sharing the most words with `text` (null if none shares any).
@@ -1699,7 +1762,9 @@ function nearestBlock(root, text) {
   return best;
 }
 
-function findText(root, needle) {
+// `source` (the words as written): note markers at its very end are part of the stretch too, so
+// the page's numbers for them go with it instead of being left behind after it.
+function findText(root, needle, source = "") {
   // Compared with runs of spaces and line breaks counted as one space, the way the page shows them.
   needle = (needle || "").replace(/\s+/g, " ").trim();
   if (!needle) return null;
@@ -1718,10 +1783,15 @@ function findText(root, needle) {
   const [sn, so] = map[at], [en, eo] = map[at + needle.length - 1];
   const range = document.createRange();
   range.setStart(sn, so); range.setEnd(en, eo + 1);
+  let marks = (/(\[\^[^\]\s]+\])+\s*$/.exec(source) || [""])[0].match(/\[\^/g)?.length || 0;
+  if (marks && eo + 1 === en.textContent.length) {
+    let next = en.nextSibling || (en.parentElement !== root ? en.parentElement.nextSibling : null);
+    while (marks-- > 0 && next && next.nodeType === 1 && next.matches("sup.fn")) { range.setEndAfter(next); next = next.nextSibling; }
+  }
   return range;
 }
 
-// Put the edits back as they were (after the user started changing one and cancelled).
+// Put the edits back as they were (after the writer started changing one and cancelled).
 function showSuggestionsAgain() { renderArticle(); }
 
 async function decide(sid, action, option = 0, text) {
@@ -1729,8 +1799,10 @@ async function decide(sid, action, option = 0, text) {
   closePop();
   try {
     const where = { side: state.side, kind: state.kind, id: state.id };
-    await api("/api/suggestion", { json: { ...where, sid, action, option, ...(text === undefined ? {} : { text }) } });
-    delete chosenOption[sid];
+    const notes = action === "accept" ? { note_text: noteDraft[sid] || {}, drop_notes: [...(dropNotes[sid] || [])] } : {};
+    await api("/api/suggestion", { json: { ...where, sid, action, option, ...notes, ...(text === undefined ? {} : { text }) } });
+    delete noteDraft[sid]; delete dropNotes[sid];
+    delete cardSelection[sid];
     delete cardText[sid];
     await loadDoc(true);
     toast(action === "accept" ? "Edit accepted" : "Edit skipped", async () => {
@@ -1743,22 +1815,249 @@ async function decide(sid, action, option = 0, text) {
 }
 
 // ---------------------------------------------------------------------------
-// The chat (Talk), and what the agent says back
+// Notes (footnotes). The file keeps a label per note; the number is where its marker first
+// appears. Tapping a number opens the note right there to read or change; the list at the end
+// is only drawn from them. A note with no words yet has an outlined number; a note with no
+// marker sits under "Notes not in the text" until the writer puts it in or moves it to Trash.
 // ---------------------------------------------------------------------------
-async function startChat() {
-  try {
-    const chat = await api("/api/chat");
-    if (!chat.chat_id) throw new Error(chat.error || "");
-    // The chat app has its own address: ours with the chat's label in place of our own.
-    const host = location.host.replace(chat.own_label, chat.chat_label);
-    const src = host === location.host ? `${chat.local_url}/${chat.chat_id}` : `${location.protocol}//${host}/${chat.chat_id}`;
-    $("chatFrame").src = src;
-    $("chatFrame").hidden = false;
-    $("talkMsg").hidden = true;
-  } catch (err) {
-    $("talkMsg").textContent = err.message || "Your writing chat couldn't start. Reload to try again.";
+const noteDraft = {};   // their words for a note a suggestion adds, by suggestion then label
+const dropNotes = {};   // notes the writer chose to delete along with the words a suggestion cuts
+const noteNumbers = () => TTWEditor.notesOf((state.doc && state.doc.body) || "").numbers;
+const labelsIn = (t) => [...new Set([...String(t || "").matchAll(/\[\^([^\]\s]+)\](?!:)/g)].map((m) => m[1]))];
+
+// Each note in the body: where its words sit and what they are (later lines un-indented).
+function noteDefs(body) {
+  const out = new Map(), lines = body.split("\n");
+  let pos = 0, fence = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i], start = pos;
+    pos += line.length + 1;
+    if (/^\s*(```|~~~)/.test(line)) { fence = !fence; continue; }
+    const m = !fence && /^\[\^([^\]\s]+)\]:[ \t]?(.*)$/.exec(line);
+    if (!m) continue;
+    const words = [m[2]];
+    let j = i + 1, end = pos;
+    while (j < lines.length) {
+      if (lines[j].trim() && /^( {1,4}|\t)/.test(lines[j])) { words.push(lines[j].replace(/^( {1,4}|\t)/, "")); end += lines[j].length + 1; j++; continue; }
+      if (!lines[j].trim()) {
+        let k = j; while (k < lines.length && !lines[k].trim()) k++;
+        if (k < lines.length && /^( {1,4}|\t)/.test(lines[k])) { for (; j < k; j++) { words.push(""); end += lines[j].length + 1; } continue; }
+      }
+      break;
+    }
+    if (!out.has(m[1])) out.set(m[1], { start, end, words: words.join("\n").replace(/^\n+|\n+$/g, "") });
+    pos = end; i = j - 1;
+  }
+  return out;
+}
+
+// The note a suggestion is about, when it changes only that note's words (null otherwise).
+function noteOfSuggestion(s, body) {
+  if (s.note_of) return s.note_of;
+  if (!s.find) return null;
+  const at = body.indexOf(s.find);
+  if (at < 0) return null;
+  for (const [label, d] of noteDefs(body)) if (at >= d.start && at + s.find.length <= d.end) return label;
+  return null;
+}
+function suggestionsForNote(label) {
+  const body = (state.doc && state.doc.body) || "";
+  return ((state.doc && state.doc.suggestions) || []).filter((s) => noteOfSuggestion(s, body) === label);
+}
+function markNoteSuggestions(root) {
+  const body = (state.doc && state.doc.body) || "";
+  const waiting = new Set(((state.doc && state.doc.suggestions) || []).map((s) => noteOfSuggestion(s, body)).filter(Boolean));
+  root.querySelectorAll("sup.fn[data-fn]").forEach((sup) => sup.classList.toggle("has-sug", waiting.has(sup.dataset.fn)));
+}
+
+// In a suggestion's card: a note whose marker the new words would lose stays, moved to the
+// nearest sentence, unless the writer ticks the box to delete it with them.
+function showNoteKeep(pop, s, text) {
+  pop.querySelector(".note-keep")?.remove();
+  const lost = labelsIn(s.find).filter((l) => !labelsIn(text).includes(l));
+  if (!lost.length) return;
+  const nums = noteNumbers(), drop = (dropNotes[s.id] ||= new Set());
+  const box = document.createElement("div");
+  box.className = "note-keep";
+  box.innerHTML = lost.map((l) => `<div>Note ${nums.get(l) || ""} stays, moved to the nearest sentence. <label><input type="checkbox" data-l="${esc(l)}"${drop.has(l) ? " checked" : ""}> Delete it instead</label></div>`).join("");
+  box.querySelectorAll("input").forEach((c) => (c.onchange = () => { if (c.checked) drop.add(c.dataset.l); else drop.delete(c.dataset.l); }));
+  (pop.querySelector(".acts") || pop.lastChild).before(box);
+}
+
+let noteOpen = null;  // {label, sid?, timer, changed}
+function closeNoteCard() {
+  const open = noteOpen;
+  if (!open) return;
+  noteOpen = null;
+  clearTimeout(open.timer);
+  const pop = $("sugPop");
+  pop.hidden = true; pop.classList.remove("note-card");
+  document.querySelectorAll("sup.open").forEach((x) => x.classList.remove("open"));
+  const done = open.flush ? open.flush() : Promise.resolve();
+  done.then(() => { if (open.changed && !state.editing) loadDoc(true); });
+}
+
+function noteAnchor(label, sid) {
+  if (sid) return document.querySelector(`.edit[data-sid="${sid}"] sup[data-fn="${CSS.escape(label)}"]`);
+  return state.editing ? ed().noteMarker(label) : art.querySelector(`sup.fn[data-fn="${CSS.escape(label)}"]`);
+}
+
+async function openNoteCard(label, anchor, sid) {
+  if (noteOpen && noteOpen.label === label && noteOpen.sid === sid) { closeNoteCard(); return; }
+  closeNoteCard();
+  closePop();
+  if (state.editing && !sid) await saveTyping();
+  const pop = $("sugPop");
+  const s = sid && (state.doc.suggestions || []).find((x) => x.id === sid);
+  const body = state.doc.body, defs = noteDefs(body), nums = noteNumbers();
+  const missing = !s && !((defs.get(label) || {}).words || "").trim();
+  const words = s ? (noteDraft[sid] && noteDraft[sid][label]) ?? ((s.notes || {})[label] || (defs.get(label) || {}).words || "") : (defs.get(label) || {}).words || "";
+  pop.className = "sug-pop sheet note-card";
+  pop.innerHTML = `<div class="note-card-head">`
+    + (s ? `<span class="note-card-num" style="color:#34407A">+</span><span>New note, suggested</span>`
+         : `<span class="note-card-num${missing ? " missing" : ""}">${nums.get(label) || ""}</span><span>Note</span>`)
+    + `<span class="spacer"></span>${s ? "" : `<button class="btn icon" data-act="remove" title="Remove this note">${TRASH_ICON}</button>`}</div>`
+    + `<textarea class="own" rows="3"></textarea>`
+    + `<div class="note-sugs"></div>`
+    + (s ? `<div class="acts"><button class="btn primary" data-act="accept">Accept</button><button class="btn" data-act="skip">Skip</button></div>` : "");
+  const box = pop.querySelector(".own");
+  box.value = words;
+  const fit = () => { box.style.height = "auto"; box.style.height = Math.max(box.scrollHeight + 2, 70) + "px"; };
+  const open = (noteOpen = { label, sid, timer: null, changed: false, flush: null });
+  if (s) {
+    // A note the suggestion adds: their changes to its words go in when the writer accepts it.
+    box.oninput = () => { fit(); (noteDraft[sid] ||= {})[label] = box.value; };
+    pop.querySelector('[data-act="accept"]').onclick = () => { noteOpen = null; pop.classList.remove("note-card"); decide(sid, "accept", 0); };
+    pop.querySelector('[data-act="skip"]').onclick = () => { noteOpen = null; pop.classList.remove("note-card"); decide(sid, "skip"); };
+  } else {
+    // The writer's own note: saved as the writer types, the page redrawn once the writer closes it.
+    let sent = words;
+    const push = () => {
+      if (box.value === sent) return Promise.resolve();
+      const text = box.value;
+      return api("/api/note", { json: { side: state.side, kind: state.kind, id: state.id, label, text, base: state.doc.modified } })
+        .then((res) => {
+          sent = text; open.changed = true;
+          state.doc.body = res.body; state.doc.modified = res.modified;
+          if (state.editing) { ed().replaceAll(res.body); }
+        })
+        .catch((err) => toast(err.message));
+    };
+    open.flush = () => { clearTimeout(open.timer); return push(); };
+    box.oninput = () => { fit(); clearTimeout(open.timer); open.timer = setTimeout(push, 700); };
+    pop.querySelector('[data-act="remove"]').onclick = () => removeNote(label);
+    drawNoteSuggestions(pop, label);
+  }
+  const where = () => noteAnchor(label, sid) || (anchor && anchor.isConnected ? anchor : null) || pop;
+  box.onfocus = () => { sitSheet(pop, where()); setTimeout(() => sitSheet(pop, where()), 350); };
+  document.querySelectorAll("sup.open").forEach((x) => x.classList.remove("open"));
+  if (anchor) anchor.classList.add("open");
+  pop.hidden = false;
+  fit();
+  sitSheet(pop, where());
+  if (!words.trim() || missing) box.focus({ preventScroll: true });
+}
+
+// Changes waiting on this note's words: each with its own tick and cross, as in the text.
+function drawNoteSuggestions(pop, label) {
+  const list = pop.querySelector(".note-sugs");
+  const body = state.doc.body, defs = noteDefs(body);
+  const wordsOf = (def) => def.replace(/^\[\^[^\]\s]+\]:[ \t]?/, "").replace(/\n( {1,4}|\t)/g, "\n");
+  list.innerHTML = "";
+  for (const s of suggestionsForNote(label)) {
+    const row = document.createElement("div");
+    row.className = "note-sug";
+    const now = (defs.get(label) || {}).words || "";
+    const from = s.find ? wordsOf(s.find) : now, to = s.find ? wordsOf(s.replace || "") : (s.notes || {})[label] || "";
+    row.innerHTML = `<div>${diffHtml(from, to)}</div><div class="acts"><button class="edit-btn ok" title="Accept">${CHECK}</button><button class="edit-btn no" title="Skip">${CROSS}</button></div>`;
+    row.querySelector(".ok").onclick = (e) => { e.stopPropagation(); const o = noteOpen; noteOpen = null; pop.classList.remove("note-card"); (o && o.flush ? o.flush() : Promise.resolve()).then(() => decide(s.id, "accept")); };
+    row.querySelector(".no").onclick = (e) => { e.stopPropagation(); const o = noteOpen; noteOpen = null; pop.classList.remove("note-card"); (o && o.flush ? o.flush() : Promise.resolve()).then(() => decide(s.id, "skip")); };
+    list.append(row);
   }
 }
+
+async function noteChange(path, extra, done) {
+  const where = { side: state.side, kind: state.kind, id: state.id };
+  try {
+    const res = await api(path, { json: { ...where, ...extra, base: state.doc.modified, undoable: true } });
+    await loadDoc(true);
+    if (done) toast(done, async () => {
+      try { await api("/api/note/undo", { json: { ...where, token: res.token } }); if (state.id === where.id) await loadDoc(true); }
+      catch (err) { toast(err.message); }
+    });
+    return res;
+  } catch (err) { toast(err.message); return null; }
+}
+async function removeNote(label) {
+  noteOpen = null;
+  $("sugPop").hidden = true; $("sugPop").classList.remove("note-card");
+  await saveTyping();
+  noteChange("/api/note/remove", { label }, "Note removed");
+}
+
+// Putting a loose note into the text: the writer taps "Put it in the text", then the word it goes after.
+let placingNote = null;
+function startPlacing(li) {
+  stopPlacing();
+  placingNote = li.dataset.fn;
+  li.classList.add("placing");
+  document.body.classList.add("placing-note");
+  li.querySelector("[data-note-place]").textContent = "Tap the word it goes after";
+}
+function stopPlacing() {
+  if (!placingNote) return;
+  art.querySelectorAll(".note.placing").forEach((li) => { li.classList.remove("placing"); li.querySelector("[data-note-place]").textContent = "Put it in the text"; });
+  document.body.classList.remove("placing-note");
+  placingNote = null;
+}
+function placeAt(e) {
+  const label = placingNote;
+  const block = e.target.closest("p, li, h1, h2, h3, h4, blockquote, figcaption, td");
+  if (!block || block.closest(".footnote")) return false;
+  let range = document.caretRangeFromPoint ? document.caretRangeFromPoint(e.clientX, e.clientY) : null;
+  if (!range && document.caretPositionFromPoint) {
+    const p = document.caretPositionFromPoint(e.clientX, e.clientY);
+    if (p) { range = document.createRange(); range.setStart(p.offsetNode, p.offset); }
+  }
+  if (!range || !block.contains(range.startContainer)) return false;
+  const prefix = document.createRange(); prefix.selectNodeContents(block); prefix.setEnd(range.startContainer, range.startOffset);
+  const at = indexInSource(state.doc.body, block.textContent, prefix.toString().length);
+  stopPlacing();
+  if (at < 0) { toast("Couldn't find that spot. Try a word in the middle of a sentence."); return true; }
+  noteChange("/api/note/place", { label, at }, "Note put in the text");
+  return true;
+}
+
+// Taps on notes come first, before word picking and suggestion cards see them.
+function onNoteTap(e) {
+  if (placingNote) {
+    if (e.target.closest("[data-note-place]")) { e.stopPropagation(); stopPlacing(); return; }
+    if (!state.editing && placeAt(e)) { e.preventDefault(); e.stopPropagation(); return; }
+  }
+  const sup = e.target.closest("sup.fn[data-fn]");
+  if (sup) {
+    e.preventDefault(); e.stopPropagation();
+    const sug = sup.closest(".edit");
+    const ids = sug ? sug.dataset.sid.split(",") : [];
+    const sid = ids.find((id) => ((state.doc.suggestions || []).find((x) => x.id === id)?.notes || {})[sup.dataset.fn]) || ids[0];
+    if (sug && sup.classList.contains("proposed")) openNoteCard(sup.dataset.fn, sup, sid);
+    else openNoteCard(sup.dataset.fn, sup);
+    return;
+  }
+  const li = e.target.closest(".footnote .note[data-fn]");
+  if (!li) return;
+  if (e.target.closest("[data-note-place]")) { e.stopPropagation(); startPlacing(li); return; }
+  if (e.target.closest("[data-note-trash]")) { e.stopPropagation(); noteChange("/api/note/remove", { label: li.dataset.fn }, "Note moved to Trash"); return; }
+  if (e.target.closest(".note-num")) {
+    // Its number in the list: back up to where it sits in the text.
+    e.stopPropagation();
+    const mark = art.querySelector(`sup.fn[data-fn="${CSS.escape(li.dataset.fn)}"]:not(.footnote sup)`);
+    if (mark) { const sc = $("docScroll"); sc.scrollTop += mark.getBoundingClientRect().top - sc.getBoundingClientRect().top - sc.clientHeight / 3; openNoteCard(li.dataset.fn, mark); }
+  }
+}
+art.addEventListener("click", onNoteTap, true);
+$("mdsrc").addEventListener("click", (e) => { const sup = e.target.closest(".edit sup.fn.proposed"); if (sup) onNoteTap(e); }, true);
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") stopPlacing(); });
 
 // ---------------------------------------------------------------------------
 // The mic: tap to talk, tap again to send; while a reply is read aloud, tap stops it.
@@ -1766,6 +2065,7 @@ async function startChat() {
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
 const mic = $("mic");
 let rec = null, listening = false, finalText = "", interimText = "", voiceOn = localStorage.getItem("ttw-voice") !== "off";
+let recordingContext = null;
 $("voiceToggle").classList.toggle("off", !voiceOn);
 
 function refreshBubble() {
@@ -1774,7 +2074,7 @@ function refreshBubble() {
 }
 function showLive() {
   const box = $("liveText");
-  // Follow the newest words, unless the user has scrolled up to reread.
+  // Follow the newest words, unless the writer has scrolled up to reread.
   const atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 24;
   box.innerHTML = finalText || interimText ? `<span class="final">${esc(finalText)}</span> ${esc(interimText)}` : "";
   refreshBubble();
@@ -1784,13 +2084,14 @@ function showLive() {
 function startListening() {
   if (!SR) { toast("This browser can't turn speech into text. Use the keyboard's dictation key in the chat instead."); return; }
   primeSpeech();
+  recordingContext = screen();
   finalText = ""; interimText = "";
   listening = true;
   mic.classList.add("rec"); mic.title = "Send";
   keepAwake();
   const begin = () => {
     rec = new SR();
-    // A recording the user discarded can still report or end after the user has started the next one: ignored.
+    // A recording the writer discarded can still report or end after the writer's started the next one: ignored.
     const me = rec;
     rec.lang = navigator.language || "en-US";
     rec.continuous = true;
@@ -1804,6 +2105,7 @@ function startListening() {
         if (r.isFinal) finalText = (finalText + " " + r[0].transcript).trim();
         else interimText += r[0].transcript;
       }
+      keepLive();
       showLive();
     };
     rec.onerror = (e) => {
@@ -1854,18 +2156,20 @@ async function finishSend() {
   const text = (finalText + " " + interimText).trim();
   finalText = interimText = "";
   showLive();
-  if (text) await send(text);
+  if (text) await send(text, {}, recordingContext);
 }
 
 // Throw the recording away instead of sending it. Undo sends it after all.
 function discardRecording() {
   const text = (finalText + " " + interimText).trim();
+  const context = recordingContext;
   listening = false; sendQueued = false; stopUi();
   try { rec.abort(); } catch { /* already stopped */ }
   rec = null;
   finalText = interimText = "";
+  dropLive();
   showLive();
-  toast("Recording discarded", text ? () => send(text) : undefined);
+  toast("Recording discarded", text ? () => send(text, {}, context) : undefined);
 }
 $("discardRec").onclick = discardRecording;
 
@@ -1874,19 +2178,59 @@ mic.onclick = () => {
   if (listening) stopAndSend(); else startListening();
 };
 
-async function send(text, extra = {}) {
-  try {
-    await api("/api/say", { json: { text, how: extra.action ? "button" : "spoken", context: { ...screen(), ...extra } } });
-    if (!isDesktop() && document.body.dataset.tab !== "talk" && !extra.action) { /* stay where you are: the agent edits what you see */ }
-  } catch (err) { toast(err.message); }
+// The writer's words are kept on this device until the app has them (a long
+// dictation was lost when the app restarted mid-send). While the writer speaks, the words so far sit
+// in "ttw-live"; once sent, each message waits in "ttw-outbox" until the app answers, and is
+// tried again until it does -- after a failed send, a reload, or the app coming back. Each
+// carries an id, so a retry the app already has is not recorded twice.
+const OUTBOX = "ttw-outbox", LIVE = "ttw-live";
+const readJson = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } };
+const writeJson = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* storage full or off */ } };
+function keepLive() {
+  const text = (finalText + " " + interimText).trim();
+  if (text) writeJson(LIVE, { text, context: recordingContext || screen(), at: Date.now() });
 }
+function dropLive() { try { localStorage.removeItem(LIVE); } catch { /* storage off */ } }
+let flushing = false, retryTimer = null;
+async function flushOutbox() {
+  if (flushing) return;
+  flushing = true;
+  clearTimeout(retryTimer);
+  try {
+    for (const m of readJson(OUTBOX, [])) {
+      try {
+        const result = await api("/api/say", { json: { text: m.text, how: m.how, cid: m.cid, context: m.context } });
+        if (result.thinking) await thinkingView.receive(result.thinking);
+      } catch (err) {
+        // Nothing heard is not worth keeping; anything else (the app restarting, no signal) is tried again.
+        if (err.message === "Nothing was heard.") { writeJson(OUTBOX, readJson(OUTBOX, []).filter((x) => x.cid !== m.cid)); continue; }
+        if (!m.warned) { toast(err.message === "A reply is already being written for this piece." ? "Your words are saved and will send when this reply finishes." : "Couldn't send yet. Your words are kept here and will go through on their own."); writeJson(OUTBOX, readJson(OUTBOX, []).map((x) => x.cid === m.cid ? { ...x, warned: true } : x)); }
+        retryTimer = setTimeout(flushOutbox, 4000);
+        return;
+      }
+      writeJson(OUTBOX, readJson(OUTBOX, []).filter((x) => x.cid !== m.cid));
+    }
+  } finally { flushing = false; }
+}
+async function send(text, extra = {}, context = null) {
+  const cid = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+  writeJson(OUTBOX, [...readJson(OUTBOX, []), { cid, text, how: extra.action ? "button" : "spoken", context: context || { ...screen(), ...extra } }]);
+  dropLive();
+  await flushOutbox();
+}
+// Words from before a reload: a recording the page lost mid-sentence goes out as it stood.
+{
+  const live = readJson(LIVE, null);
+  if (live && live.text) { send(live.text, {}, live.context); toast("Sent what you were saying before the page reloaded."); }
+  else flushOutbox();
+}
+window.addEventListener("online", flushOutbox);
 
 // What the agent should know about the screen.
 function screen() {
-  const s = { tab: document.body.dataset.tab, side: state.side === "k" ? "garden" : "canvas", view: state.view };
+  const s = { tab: document.body.dataset.tab, side: "canvas", view: state.view };
   if (state.view === "doc" || state.view === "page") s.item = { kind: state.kind, id: state.id, title: state.title };
-  if (state.side === "k" && state.view === "list" && $("kSearch").value.trim()) s.search = $("kSearch").value.trim();
-  const ptr = state.view === "doc" ? pointing() : null;
+  const ptr = state.view === "doc" ? (thinkingView.active ? thinkingPointing : pointing()) : null;
   if (ptr) s.pointing = ptr;
   if (!BESIDE && besideOpen() && besideScreen) s.beside = besideScreen;
   return s;
@@ -1933,7 +2277,7 @@ function listen() {
   es.onmessage = (e) => {
     const ev = JSON.parse(e.data);
     if (ev.type === "hello" && ev.version !== window.PAGE_VERSION && !reloading) { reloading = true; reloadWhenIdle(); }
-    if (ev.type === "reply") speak(ev.text);
+    if (ev.type === "reply" && state.view !== "doc") speak(ev.text);
     if (ev.type === "suggesting" && state.view === "doc" && ev.side === state.side && ev.id === state.id) {
       if (ev.state === "started") setSuggesting(true);
       if (ev.state === "done") {
@@ -1944,7 +2288,7 @@ function listen() {
     if (ev.type === "changed") {
       if (state.view === "doc" && ev.side === state.side && ev.id === state.id) refreshDoc();
       else if (state.view === "page" && ev.side === "canvas" && ev.id === state.id) loadPage();
-      else if (state.view === "list" && ev.side === state.side) (state.side === "k" ? loadK() : loadCanvas());
+      else if (state.view === "list" && ev.side === state.side) loadCanvas();
       else if (state.view === "trash") loadTrash();
     }
   };
@@ -1953,11 +2297,11 @@ function listen() {
 
 // Live updates can be missed (a phone pauses the page, a connection drops quietly), so while a
 // document is open the page also checks every few seconds whether it or its edits changed.
-// It never reloads under them: while the user is typing, in history, or has an edit open, it waits.
+// It never reloads under them: while the writer's typing, in history, or has an edit open, it waits.
 let pendingRefresh = false;
 function refreshDoc() {
   if (state.view !== "doc" || !state.doc) return;
-  if (state.editing || historyOpen || !$("sugPop").hidden) { pendingRefresh = true; return; }
+  if (state.editing || stopping || readingTransition || historyOpen || !$("sugPop").hidden) { pendingRefresh = true; return; }
   pendingRefresh = false;
   loadDoc(true);
 }
@@ -1971,13 +2315,13 @@ async function checkStamp() {
 setInterval(checkStamp, 4000);
 document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") checkStamp(); });
 
-// A newer version of the app is out: reload as soon as the user isn't typing, talking, or deciding.
+// A newer version of the app is out: reload as soon as the writer isn't typing, talking, or deciding.
 function reloadWhenIdle() {
-  const busy = state.editing || listening || mic.classList.contains("speaking") || !$("sugPop").hidden;
+  const busy = state.editing || stopping || readingTransition || listening || mic.classList.contains("speaking") || !$("sugPop").hidden || document.activeElement === $("thinkingInput");
   if (busy) { setTimeout(reloadWhenIdle, 5000); return; }
   location.reload();
 }
-// Check for a newer version whenever the user comes back to the page (phones pause pages in the background).
+// Check for a newer version whenever the writer comes back to the page (phones pause pages in the background).
 let reloading = false;
 async function checkVersion() {
   if (reloading || document.visibilityState !== "visible") return;
@@ -1987,7 +2331,6 @@ document.addEventListener("visibilitychange", checkVersion);
 
 if (!location.hash) history.replaceState({}, "", places.last || "#canvas");
 route();
-if (!BESIDE) startChat();
 listen();
 
 // Settings: the modes and dials that steer how the writing chat talks back.
@@ -2039,54 +2382,9 @@ $("settingsBtn").onclick = () => ($("settingsPane").hidden ? openSettings() : cl
 $("settingsClose").onclick = closeSettings;
 $("setReset").onclick = () => { talkSettings = { ...talkSettings, mode: "off", dials: Object.fromEntries(SET_DIALS.map((d) => [d[0], 50])) }; drawSettings(); saveSettings(); };
 
-// Who's in the conversation: people the user brings in, whom the writing chat speaks for.
-const ROOM_IDEAS = ["Kim Kardashian", "Rick Rubin", "Björk", "Werner Herzog", "Ira Glass", "Stewart Brand", "Miuccia Prada"];
-const ROOM_COLORS = ["#C2452D", "#3D6B8C", "#5E7A3A", "#8A5A9E"];
-const ROOM_MAX = 4;
-function drawRoom() {
-  const room = talkSettings?.room || [], box = $("roomStrip");
-  box.innerHTML = "";
-  const add = (cls, text) => { const e = document.createElement("span"); e.className = cls; e.textContent = text; box.appendChild(e); return e; };
-  add("lbl", "In the conversation:"); add("who", "You"); add("who", "Writing partner");
-  room.forEach((name, i) => {
-    const c = add("chip", name); c.style.background = ROOM_COLORS[i % ROOM_COLORS.length];
-    const x = document.createElement("button"); x.textContent = "×"; x.title = `Ask ${name} to leave`;
-    x.onclick = () => setRoom(room.filter((n) => n !== name), `${name} left`);
-    c.appendChild(x);
-  });
-  if (room.length < ROOM_MAX) {
-    const b = document.createElement("button"); b.className = "add"; b.textContent = "+ Add someone";
-    b.onclick = () => { const p = $("roomPicker"); p.hidden = !p.hidden; if (!p.hidden) { drawRoomIdeas(); $("roomName").focus(); } };
-    box.appendChild(b);
-  }
-}
-function drawRoomIdeas() {
-  const box = $("roomIdeas"); box.innerHTML = "";
-  for (const name of ROOM_IDEAS.filter((n) => !(talkSettings.room || []).includes(n))) {
-    const b = document.createElement("button"); b.textContent = name; b.onclick = () => joinRoom(name); box.appendChild(b);
-  }
-}
-function joinRoom(name) {
-  name = name.trim(); const room = talkSettings.room || [];
-  if (!name) return;
-  $("roomPicker").hidden = true; $("roomName").value = "";
-  if (room.includes(name) || room.length >= ROOM_MAX) return;
-  setRoom([...room, name], `${name} joined. They'll speak from your next message.`);
-}
-async function setRoom(room, said) {
-  talkSettings.room = room; drawRoom();
-  const r = await fetch("/api/talk-settings", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(talkSettings) });
-  if (r.ok) { talkSettings = await r.json(); drawRoom(); toast(said); } else toast("Couldn't save that");
-}
-$("roomName").addEventListener("keydown", (e) => {
-  if (e.key === "Enter") joinRoom(e.target.value);
-  if (e.key === "Escape") $("roomPicker").hidden = true;
-});
-fetch("/api/talk-settings").then((r) => r.json()).then((s) => { talkSettings = talkSettings || s; drawRoom(); });
-
 // ---------------------------------------------------------------------------
 // Side by side (laptop only): a second document, list or page in a pane to the right.
-// It stays open, on whatever it last showed, until the user closes it.
+// It stays open, on whatever it last showed, until the writer closes it.
 // ---------------------------------------------------------------------------
 let besideScreen = null;
 const besideOpen = () => !$("besidePane").hidden;

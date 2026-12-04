@@ -1,4 +1,4 @@
-"""Version history for every document and garden note.
+"""Version history for every Canvas document and page.
 
 Not every keystroke: a version is the state at the end of a burst of changes by
 one author ("you" typing in the app, or "agent" -- any change made outside the
@@ -26,13 +26,6 @@ class Versions:
 
     def _dir(self, side: str, item_id: str) -> Path:
         return self.root / hashlib.sha1(f"{side}:{item_id}".encode()).hexdigest()[:16]
-
-    def move(self, side: str, old_id: str, new_id: str) -> None:
-        """An item was renamed: its history goes with it (unless the new name already has one)."""
-        with self._lock:
-            old, new = self._dir(side, old_id), self._dir(side, new_id)
-            if old.is_dir() and not new.exists():
-                old.rename(new)
 
     def _index(self, folder: Path) -> list[dict]:
         index = folder / "index.json"

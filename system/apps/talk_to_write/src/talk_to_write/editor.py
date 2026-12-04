@@ -1,15 +1,21 @@
-"""Voice edits: line edits in the user's own voice, made fast.
+"""Voice edits: a deep edit of the writer's draft, in the writer's own voice.
 
-One Claude call per section of the document, run in parallel, each with
-everything it needs already in the prompt: what makes a good edit (the shared
-editing guide), what the user has said out loud to the app about the piece (dictation,
-word for word), and their own raw writing -- all their finished essays and site pages,
-plus the garden notes most like that section (for style; their rough private notes are
-left out, since they show how the user jots, not how the user writes at their best). Each call
-also sees the whole piece, so its edits serve what the section is doing in it. No summary of their style: the model reads their words directly. No tool use and no back-and-forth, so a section's edits arrive in
-a minute or two and appear in the document as each section finishes.
+Two passes. First one Claude call reads the whole piece the way a top editor would:
+what it argues, what the writer is wrestling with (from the draft and what they have
+said out loud about it), where the logic, structure and pacing fail, and which darlings
+to cut. It returns that read plus whole-piece edits (cuts and moves of any size). Then
+one call per section, run in parallel, makes line edits that follow from the read. Opus
+does the read; Sonnet drafts the line edits. There is no checking pass after the
+drafts: such a pass tended to throw out worthwhile cuts.
 
-Runs keyless on their Claude subscription through ``claude -p`` (see the
+Voice comes from the draft itself and, optionally, a fixed sample of the writer's own
+finished writing (``voice/passages.jsonl``, empty until the writer adds samples with the
+suggest-voice-edits skill's tool). The sample is the same for every call, never passages
+picked for sharing words with the draft: those pull edits back toward older phrasings.
+With no samples, edits follow the draft's own voice. What makes a good edit is the
+shared editing guide.
+
+Runs keyless on the workspace's Claude subscription through ``claude -p`` (see the
 use-ai-integration skill; ``claude_p.py`` is its helper, copied in).
 """
 
@@ -17,8 +23,10 @@ import json
 import logging
 import math
 import re
+import subprocess
 import tempfile
 import threading
+import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -32,32 +40,55 @@ class _EditBatchState(TypedDict):
     errors: list[str]
 
 
-# Which model and how hard it thinks. Opus for judgment about voice; high effort, since
-# mediocre edits cost them more than a slower wait does.
+# Which model and how hard it thinks. Opus reads the whole piece (the judgment); Sonnet
+# drafts the line edits from that read. High effort, since mediocre edits cost the writer
+# more than a slower wait does.
 EDIT_MODEL = "opus"
+DRAFT_MODEL = "sonnet"
 EDIT_EFFORT = "high"
 PARALLEL_SECTIONS = 3
 SECTION_WORDS = 700
 GUIDE = Path(".agents/skills/suggest-voice-edits/editing-guide.md")
-ALWAYS_KINDS = {"essay", "page"}  # their finished pieces: small, so every prompt gets all of them
-# Per section, the passages most like it, from their curated writing only (garden notes).
-# Style comes only from their writing; what the user said aloud is given separately, for meaning.
-NEAREST = {"garden": 24}
-NOTE_KINDS = {"obsidian", "logseq"}
-NOTE_MIN_WORDS = 60  # paragraphs of thought, not fragments, to-dos, or link lists
-# What the user has said to the app (dictation, word for word): all of it about this piece first.
+# The writer's own finished pieces, whole, longest first, up to this many words in total.
+# Style comes only from their writing; what they said aloud is given separately, for meaning.
+VOICE_SAMPLE_WORDS = 15000
+# What the writer has said to the app (dictation, word for word): all of it about this piece first.
 SAID_HERE = 10  # messages said while on this document, most like the section first
+SAID_HERE_READ = 60  # the whole-piece read hears much more of it
 SAID_ELSEWHERE = 4  # messages said about other things that share the most words with it
 SAID_MAX_WORDS = 600  # a long message is cut to its part most like the section
 STOP = set(
     "about above after again against also although always among another anyone because been before being below between both "
-    "cannot could does doing down during each even every from further have having here theirs themselves himself into itself just "
+    "cannot could does doing down during each even every from further have having here hers herself himself into itself just "
     "more most much must myself never only other ought ours ourselves over same should some such than that their theirs them "
     "themselves then there these they this those through under until very were what when where which while whom will with "
     "would your yours yourself yourselves really things thing like make made many people other want going know think".split()
 )
 WORD = re.compile(r"[a-z][a-z']{3,}")
 HEADING = re.compile(r"^#{1,4} ")
+
+LINE_KINDS = ["cut", "argument", "pacing", "voice"]
+READ_KINDS = ["cut", "argument", "structure", "pacing", "voice"]
+READ_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "read": {"type": "string"},
+        "edits": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string", "enum": READ_KINDS},
+                    "find": {"type": "string"},
+                    "options": {"type": "array", "items": {"type": "string"}},
+                    "why": {"type": "string"},
+                },
+                "required": ["kind", "find", "options", "why"],
+            },
+        },
+    },
+    "required": ["read", "edits"],
+}
 
 SCHEMA = {
     "type": "object",
@@ -69,7 +100,7 @@ SCHEMA = {
                 "properties": {
                     "kind": {
                         "type": "string",
-                        "enum": ["ai", "concrete", "landing", "rhythm", "trim"],
+                        "enum": LINE_KINDS,
                     },
                     "find": {"type": "string"},
                     "small": {
@@ -88,15 +119,7 @@ SCHEMA = {
                     "quote": {"type": "string"},
                     "source_title": {"type": "string"},
                 },
-                "required": [
-                    "kind",
-                    "find",
-                    "small",
-                    "rewrites",
-                    "why",
-                    "quote",
-                    "source_title",
-                ],
+                "required": ["kind", "find", "small", "rewrites", "why"],
             },
         }
     },
@@ -111,60 +134,48 @@ def words_of(text: str) -> set[str]:
 
 
 class PassageBank:
-    """Their own writing, grouped: finished pieces, garden notes, private notes (a subset), speech."""
+    """Optional samples of the writer's own finished writing, one passage per line.
+
+    Empty by default. Each line is ``{"text", "title", "source", "date", "kind"}``; the
+    passages of one piece (same title) are joined back into the whole piece."""
 
     def __init__(self, path: Path) -> None:
         self.path = path
-        self._loaded: tuple[float, dict[str, list[tuple[dict, set[str]]]]] | None = None
+        self._loaded: tuple[float, list[dict]] | None = None
         self._lock = threading.Lock()
 
-    @staticmethod
-    def group_of(p: dict) -> str | None:
-        kind, text = p.get("kind"), p.get("text", "")
-        if kind in ALWAYS_KINDS:
-            return "always"
-        if kind in ("garden", "spoken"):
-            return kind
-        if kind == "claude-chat" and len(text.split()) >= 40:
-            return "chats"
-        if kind in NOTE_KINDS and len(text.split()) >= NOTE_MIN_WORDS:
-            if "TODO" in text or text.count("[[") > 3 or text.count("http") > 1:
-                return None
-            return "notes"
-        return None
-
-    def groups(self) -> dict[str, list[tuple[dict, set[str]]]]:
+    def passages(self) -> list[dict]:
         with self._lock:
             mtime = self.path.stat().st_mtime if self.path.exists() else 0.0
             if self._loaded is None or self._loaded[0] != mtime:
-                groups: dict[str, list[tuple[dict, set[str]]]] = {}
+                rows: list[dict] = []
                 if self.path.exists():
                     for line in self.path.open():
-                        p = json.loads(line)
-                        group = self.group_of(p)
-                        if group:
-                            groups.setdefault(group, []).append((p, words_of(p["text"])))
-                self._loaded = (mtime, groups)
+                        if line.strip():
+                            p = json.loads(line)
+                            if isinstance(p.get("text"), str) and p["text"].strip():
+                                rows.append(p)
+                self._loaded = (mtime, rows)
             return self._loaded[1]
 
-    def for_section(self, text: str) -> list[dict]:
-        """All their finished pieces, then the nearest passages of each other kind."""
-        groups = self.groups()
-        chosen = [p for p, _ in groups.get("always", [])]
-        want = words_of(text)
-        for group, k in NEAREST.items():
-            scored = []
-            for p, ws in groups.get(group, []):
-                overlap = len(want & ws)
-                if overlap:
-                    scored.append((overlap / math.sqrt(len(ws) + 5), p))
-            scored.sort(key=lambda s: s[0], reverse=True)
-            chosen += [p for _, p in scored[:k]]
+    def voice_sample(self) -> list[dict]:
+        """The same for every call: the writer's pieces whole, longest first, within a word budget."""
+        pieces: dict[str, dict] = {}
+        for p in self.passages():
+            piece = pieces.setdefault(p.get("title") or p.get("source") or "", {**p, "text": ""})
+            piece["text"] = (piece["text"] + "\n\n" + p["text"]).strip()
+        chosen, words = [], 0
+        for piece in sorted(pieces.values(), key=lambda n: len(n["text"].split()), reverse=True):
+            n = len(piece["text"].split())
+            if chosen and words + n > VOICE_SAMPLE_WORDS:
+                continue
+            chosen.append(piece)
+            words += n
         return chosen
 
 
-def said_about(transcript: Path, item_id: str, section: str) -> list[dict]:
-    """What the user has said to the app that bears on this section: everything said while on this
+def said_about(transcript: Path, item_id: str, section: str, here_max: int = SAID_HERE) -> list[dict]:
+    """What the writer has said to the app that bears on this section: everything said while on this
     document (most like the section first), then the closest things said elsewhere."""
     if not transcript.exists():
         return []
@@ -182,7 +193,7 @@ def said_about(transcript: Path, item_id: str, section: str) -> list[dict]:
     here.sort(key=lambda r: r[0], reverse=True)
     elsewhere = [r for r in elsewhere if r[0] > 0]
     elsewhere.sort(key=lambda r: r[0], reverse=True)
-    return [r[1] for r in here[:SAID_HERE]] + [r[1] for r in elsewhere[:SAID_ELSEWHERE]]
+    return [r[1] for r in here[:here_max]] + [r[1] for r in elsewhere[:SAID_ELSEWHERE]]
 
 
 def trim_to(text: str, want: set[str]) -> str:
@@ -232,15 +243,59 @@ def sections(body: str) -> list[str]:
     ]
 
 
-LABELS = {
-    "essay": "essay",
-    "page": "their website",
-    "garden": "garden note",
-    "obsidian": "private note",
-    "logseq": "private note",
-    "spoken": "said aloud",
-    "claude-chat": "their message in a chat",
-}
+def _voice_block(passages: list[dict]) -> str:
+    if not passages:
+        return (
+            "# The writer's voice\n\nNo samples of the writer's other writing were supplied. "
+            "Judge their voice from the draft itself (its strongest sentences) and from what they "
+            "have said about it; don't impose a house style.\n\n"
+        )
+    shown = "\n\n".join(
+        f'[{p.get("kind") or "writing"}] "{p.get("title")}"{" (" + str(p.get("date")) + ")" if p.get("date") else ""}\n{p['text']}'
+        for p in passages
+    )
+    return (
+        "# The writer's own finished writing (read it for how they sound: their voice and vibe. "
+        "Don't reuse its phrases; write new sentences that sound like them at their best)\n\n"
+        f"{shown}\n\n"
+    )
+
+
+def _said_block(said: list[dict]) -> str:
+    if not said:
+        return ""
+    spoken = "\n\n".join(
+        f"[{d['at']}{' — while on ' + repr(d['title']) if d['title'] else ''}]\n{d['text']}"
+        for d in said
+    )
+    return (
+        "# What the writer has said out loud about this piece (dictation to the app, rough and "
+        "mis-heard in places). Read it for what they mean and what they are wrestling with, not "
+        "for wording.\n\n"
+        f"{spoken}\n\n"
+    )
+
+
+def build_read_prompt(title: str, body: str, passages: list[dict], said: list[dict]) -> str:
+    """The whole-piece read: what the piece is doing, and edits of any size."""
+    return (
+        _voice_block(passages)
+        + _said_block(said)
+        + f'# The draft: "{title}"\n\n<piece>\n{body}\n</piece>\n\n'
+        "Read the whole piece as the writer's editor, following the editing guide. Answer with:\n"
+        "- `read`: your editor's read, at most about 250 words, plain: what the piece argues and "
+        "what the reader should feel at the end; the few things the writer is really wrestling with "
+        "(protected from cuts); and the main problems of logic, structure and pacing, and the "
+        "darlings that should go. The line editors working on each section will follow it.\n"
+        "- `edits`: the edits that need the whole piece in view, most valuable first: cuts (a "
+        "sentence, a paragraph, a run of paragraphs), points made twice, moves and merges, a "
+        "missing step in the argument, a weak opening or ending. Not small line fixes: those come "
+        "next, section by section. `find` is copied exactly from <piece> (it may span paragraphs, "
+        "separated by a blank line exactly as in the draft). `options` are 1-3 genuinely different "
+        "replacements for `find`; a cut is the option \"\" (empty), or a short bridge if the text "
+        "around it needs one. A move is a replacement of the stretch that holds both places. "
+        "Be bold about cuts that make the piece stronger."
+    )
 
 
 def build_prompt(
@@ -250,65 +305,36 @@ def build_prompt(
     said: list[dict],
     small_only: bool,
     whole: str = "",
+    read: str = "",
 ) -> str:
-    spoken = "\n\n".join(
-        f"[{d['at']}{' — while on ' + repr(d['title']) if d['title'] else ''}]\n{d['text']}"
-        for d in said
-    )
-    shown = "\n\n".join(
-        f'[{LABELS.get(p.get("kind", ""), p.get("kind"))}] "{p.get("title")}"{" (" + str(p.get("date")) + ")" if p.get("date") else ""}\n{p["text"]}'
-        for p in passages
-    )
     ask = (
-        "First work out what the whole piece argues and what this section has to do for it. Then suggest "
-        "only the edits to this section that make it clearly better at that, following the editing guide, "
-        "most valuable first. No edits is a fine answer for a strong section."
+        "Suggest only the line edits to this section that make it clearly better, following the "
+        "editing guide and the editor's read, most valuable first. Cuts first. No edits is a "
+        "fine answer for a strong section. Leave out anything the editor's read already covers "
+        "with an edit of its own."
         if not small_only
-        else "The user asked for small edits only this time: give `small` fixes and leave `rewrites` empty."
-    )
-    said_block = (
-        "# What the user means: what the user has said out loud about this piece (phone dictation to the "
-        "app, rough and mis-heard in places). Read it for their ideas, not their wording.\n\n"
-        f"{spoken}\n\n"
-        if spoken
-        else ""
+        else "The writer asked for small edits only this time: give `small` fixes and leave `rewrites` empty."
     )
     whole_block = (
-        f'# The whole piece, for context (edit only the section below)\n\n<piece>\n{whole}\n</piece>\n\n'
+        f"# The whole piece, for context (edit only the section below)\n\n<piece>\n{whole}\n</piece>\n\n"
         if whole.strip() and whole.strip() != section.strip()
         else ""
     )
-    style_block = (
-        "# Their own writing, raw (read it for their style: how the user writes at their best)\n\n"
-        f"{shown}\n\n"
-        if shown
-        else "# Their own writing: none is available yet, so take their style from the draft itself.\n\n"
-    )
-    quote_rule = (
-        "For each edit, `quote` is a short verbatim line "
-        "from one of the passages above that shows the same kind of move, with its title as `source_title`; "
-        "leave both empty only when no passage shows it."
-        if shown
-        else "Leave `quote` and `source_title` empty: there are no passages to quote."
-    )
+    read_block = f"# The editor's read of the whole piece (follow it)\n\n{read}\n\n" if read.strip() else ""
     return (
-        style_block
-        + said_block
+        _voice_block(passages)
+        + _said_block(said)
         + whole_block
+        + read_block
         + f'# The draft: a section of "{title}"\n\n'
         f"<section>\n{section}\n</section>\n\n"
         f"{ask} "
-        "`find` must be copied exactly from inside <section>. "
-        + quote_rule
-        + (
-            " Use what the user said out loud only for meaning: where the draft misses or blurs an idea, a "
-            "specific, or a step the user clearly meant, write it in the style of their written work. Never move "
-            "the draft's wording toward how the user said it, and never offer a spoken phrase back for an idea the "
-            "draft already expresses: the draft is usually the better-worded version. "
-            "`quote` always comes from their written passages, never from what the user said aloud."
-            if spoken
-            else ""
-        )
+        "`find` must be copied exactly from inside <section>, within one paragraph. `small` holds "
+        "independent fixes inside `find` (`from` an exact stretch of it, `to` its replacement; an "
+        "empty `to` cuts it). `rewrites` holds 1-3 genuinely different fuller versions of the whole "
+        "`find`, in the writer's voice, never longer than `find` unless they add a missing step. A real "
+        "problem with no clearly better fix is a note: `small` and `rewrites` both empty, `why` "
+        "saying the problem."
     )
 
 
@@ -321,7 +347,7 @@ class Editor:
         )
         self.running: dict[
             tuple[str, str], int
-        ] = {}  # (side, id) -> sections still to come
+        ] = {}  # (side, id) -> calls still to come
         self._lock = threading.Lock()
 
     def busy(self, side: str, item_id: str) -> bool:
@@ -338,20 +364,32 @@ class Editor:
         on_edits: Callable[[list[dict]], None],
         on_done: Callable[[int, str | None], None],
     ) -> int:
-        """Begin edits for the whole body (or just `scope`). Calls on_edits per section, then on_done once."""
+        """Begin edits for the whole body (or just `scope`): the whole-piece read first, then
+        line edits per section that follow it. Calls on_edits as edits arrive, then on_done once."""
         chunks = [scope] if scope else sections(body)
         if not chunks:
             on_done(0, None)
             return 0
         guide = GUIDE.read_text()
         key = (side, item_id)
+        deep = not small_only
         with self._lock:
-            self.running[key] = self.running.get(key, 0) + len(chunks)
+            self.running[key] = self.running.get(key, 0) + len(chunks) + (1 if deep else 0)
         state: _EditBatchState = {"count": 0, "errors": []}
 
-        def run(chunk: str) -> None:
+        def finish_one() -> None:
+            with self._lock:
+                self.running[key] -= 1
+                left = self.running[key]
+            if left == 0:
+                on_done(
+                    state["count"],
+                    state["errors"][0] if state["errors"] and not state["count"] else None,
+                )
+
+        def run(chunk: str, read: str) -> None:
             try:
-                edits = self.edit_section(chunk, title, guide, small_only, item_id, body)
+                edits = self.edit_section(chunk, title, guide, small_only, item_id, body, read)
                 state["count"] += len(edits)
                 if edits:
                     on_edits(edits)
@@ -359,20 +397,71 @@ class Editor:
                 log.exception("voice edits failed for a section")
                 state["errors"].append(str(err))
             finally:
-                with self._lock:
-                    self.running[key] -= 1
-                    left = self.running[key]
-                if left == 0:
-                    on_done(
-                        state["count"],
-                        state["errors"][0]
-                        if state["errors"] and not state["count"]
-                        else None,
-                    )
+                finish_one()
 
-        for chunk in chunks:
-            self.pool.submit(run, chunk)
+        def read_then_sections() -> None:
+            read = ""
+            try:
+                read, edits = self.read_piece(title, body, guide, item_id)
+                # Kept whole, so the editor's read of each round can be read back later.
+                with (self.data_dir / "editor_reads.jsonl").open("a") as f:
+                    f.write(json.dumps({"side": side, "id": item_id, "at": time.time(), "read": read,
+                                        "edits": edits}, ensure_ascii=False) + "\n")
+                if scope:
+                    edits = [e for e in edits if e["find"] in scope]
+                state["count"] += len(edits)
+                if edits:
+                    on_edits(edits)
+            except (claude_p.ClaudeCLIError, OSError, ValueError, KeyError) as err:  # line edits still come without the read
+                log.exception("whole-piece read failed")
+                state["errors"].append(str(err))
+            for chunk in chunks:
+                self.pool.submit(run, chunk, read)
+            finish_one()
+
+        if deep:
+            threading.Thread(target=read_then_sections, name="voice-edits-read", daemon=True).start()
+        else:
+            for chunk in chunks:
+                self.pool.submit(run, chunk, "")
         return len(chunks)
+
+    def _ask(self, prompt: str, guide: str, schema: dict, model: str = EDIT_MODEL) -> dict:
+        system = guide + "\n\nAnswer with the JSON object only."
+        # The prompt (voice samples, what the writer said, the piece) runs past the system's limit on
+        # one command-line argument, so it goes in on stdin; claude -p reads it from there.
+        argv = claude_p._completion_argv("", system=system, model=model)
+        cut = argv.index("--")
+        argv = argv[:cut] + ["--effort", EDIT_EFFORT, "--json-schema", json.dumps(schema)]
+        with tempfile.TemporaryDirectory(prefix="voice_edits_") as cwd:
+            proc = subprocess.run(argv, input=prompt, capture_output=True, text=True,
+                                  env=dict(claude_p._child_env(False)), check=False, cwd=cwd)
+        if proc.returncode != 0:
+            raise claude_p.ClaudeCLIError(f"claude -p exited {proc.returncode}: {proc.stderr.strip()[:500]}")
+        result = claude_p._parse_result(json.loads(proc.stdout))
+        text = re.sub(r"^```(?:json)?\s*|\s*```$", "", result.text.strip())
+        return json.loads(text)
+
+    def read_piece(self, title: str, body: str, guide: str, item_id: str = "") -> tuple[str, list[dict]]:
+        """The editor's read of the whole piece, and its edits of any size: one suggestion per
+        option, each a whole-text change (`source` "editor") the page shows like the chat's."""
+        said = said_about(self.data_dir / "transcript.jsonl", item_id, body, SAID_HERE_READ)
+        answer = self._ask(build_read_prompt(title, body, self.bank.voice_sample(), said), guide, READ_SCHEMA)
+        out = []
+        for e in answer.get("edits", []):
+            find = e.get("find", "")
+            if not find or find not in body:
+                continue
+            options = [o for o in e.get("options", []) if isinstance(o, str) and o != find]
+            if not options and e.get("kind") == "cut":
+                options = [""]
+            for n, option in enumerate(options[:3]):
+                why = e.get("why", "")
+                if len(options) > 1:
+                    why = f"Option {n + 1} of {min(len(options), 3)}. {why}"
+                out.append({"source": "editor", "kind": e.get("kind", ""), "find": find,
+                            "options": [option], "replace": option, "why": why})
+        return str(answer.get("read", "")), out
 
     def edit_section(
         self,
@@ -382,22 +471,11 @@ class Editor:
         small_only: bool,
         item_id: str = "",
         whole: str = "",
+        read: str = "",
     ) -> list[dict]:
         said = said_about(self.data_dir / "transcript.jsonl", item_id, section)
-        prompt = build_prompt(
-            section, title, self.bank.for_section(section), said, small_only, whole
-        )
-        system = guide + "\n\nAnswer with the JSON object only."
-        argv = claude_p._completion_argv(prompt, system=system, model=EDIT_MODEL)
-        cut = argv.index("--")
-        argv[cut:cut] = ["--effort", EDIT_EFFORT, "--json-schema", json.dumps(SCHEMA)]
-        with tempfile.TemporaryDirectory(prefix="voice_edits_") as cwd:
-            result = claude_p._run_blocking(
-                argv, env=claude_p._child_env(False), cwd=cwd
-            )
-        text = result.text.strip()
-        text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text)
-        edits = json.loads(text).get("edits", [])
+        prompt = build_prompt(section, title, self.bank.voice_sample(), said, small_only, whole, read)
+        edits = self._ask(prompt, guide, SCHEMA, DRAFT_MODEL).get("edits", [])
         out = []
         for e in edits:
             find = e.get("find", "")
@@ -416,6 +494,9 @@ class Editor:
                 for r in e.get("rewrites", [])
                 if isinstance(r, str) and r.strip() and r != find
             ][:3]
+            if e.get("kind") == "cut" and not small and not rewrites:
+                # A cut that names no replacement removes all of `find` (not a note).
+                small = [{"from": find, "to": ""}]
             all_small = find
             for fix in small:
                 all_small = all_small.replace(fix["from"], fix["to"], 1)

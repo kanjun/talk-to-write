@@ -1,8 +1,8 @@
 ---
 title: "Talk to Write"
-description: "Talk out loud and turn the best of what you say into essays in your own voice"
+description: "Think through your writing, speak your ideas, and review edits in your own voice"
 thumbnail: "template.svg"
-version: v5
+version: v6
 format: v2
 ---
 
@@ -16,21 +16,19 @@ follow "How to adapt it" below.
 
 ## What it is
 
-Talk out loud and turn the best of what you say into essays in your own voice
+Think through your writing, speak your ideas, and review edits in your own voice
 
-Talk to Write is a writing app for people who think best out loud. You talk (from
-your phone or your desktop), and a dedicated writing chat turns what you said into
-proposed changes to your draft, built only from your own spoken words, cleaned up
-(filler and false starts dropped, grammar fixed), never sentences the AI made up.
-Every change shows up in the document as a blue suggestion you accept, skip, or
-rework, so the words stay yours. The app has three tabs: **Talk** (the writing chat,
-whose replies are read aloud), **Canvas** (your documents, plus HTML pages the chat
-makes for you, such as a narrative map or a chart), and **Garden** (an Obsidian-style
-notes folder you connect, read and edited in place). A "Suggest edits" button asks
-for line edits in your own written voice: each one comes with small fixes you can
-combine and fuller rewrites, and, once you point it at samples of your writing, the
-line of yours it is modelled on. Each piece keeps a running history of everything you
-said about it, so the chat picks up where you left off.
+Talk to Write is a writing app for working on your own essays and drafts. Its one
+list, the **Canvas**, holds your documents (it starts empty: you add your own writing)
+and any HTML pages an agent makes for you. Every document has two views: **Writing**,
+the document itself, where you type, add footnotes and images, and accept or skip
+proposed changes one at a time (each can be switched between the original and the
+proposed wording first); and **Thinking**, one saved conversation per document with
+a thoughtful writing partner that reads the whole draft every turn, explores the
+problem with you when you're still working it out, and proposes reviewable edits when
+you ask for them. You can type or tap the microphone and speak; spoken words are
+kept word for word. **Suggest edits** asks an editor for a whole-piece read plus line
+edits in your own voice. The app also installs as its own app on a phone.
 
 ## How it works
 
@@ -42,45 +40,38 @@ from the original agent onto a clean default-workspace-template base):
 - `.agents/skills/talk-to-write`
 - `.agents/skills/suggest-voice-edits`
 
-- `system/apps/talk_to_write` -- the app: a Flask backend (`src/talk_to_write/runner.py`)
-  and a single-page frontend (`static/`), with a prebuilt rich-text editor bundle
-  (`static/editor.js`, rebuilt from `editor/` with `editor/build.sh` only if you change
-  it). Modules: `store.py` (Canvas documents and pages, with Trash), `garden.py` (the
-  notes folder, edited in place; deletes go to the folder's `.trash`), `versions.py`
-  (version history per document), `threads.py` (one running history per piece),
-  `chat_bridge.py` (the writing chat), `editor.py` (voice edits), `speaking.py` (a
-  record of everything spoken, and a "speaking voice" section in the voice guide),
-  `talkback.py` (the talk-back modes, dials and invited "council" voices), and
-  `claude_p.py` (the helper for calling Claude).
+- `system/apps/talk_to_write` -- the app (Flask, Python package `talk_to_write`,
+  with its tests). `runner.py` serves the page and API; `store.py` keeps Canvas
+  documents and pages; `versions.py` keeps version history; `thinking.py`,
+  `codex_completion.py`, `thinking_focus.py` and `essay_intentions.py` run the
+  Thinking conversations; `thinking-prompt.md` is Thinking's writing-craft
+  instructions; `editor.py` runs Suggest edits; `talkback.py` holds the reply-style
+  settings (a mode and five dials); `footnotes.py`, `render.py` and the `editor/`
+  CodeMirror source (built into `static/editor.js`) make the writing view.
 - `system/supervisord.conf.d/talk-to-write.conf` -- the supervisord program
-  `talk-to-write`, which registers the app on port **8099** through
-  `forward_port.py` (from `app.toml`) and runs the `talk-to-write` console script.
-  `app.toml` keeps it running with no window open, since it is often used from a phone.
-- `.agents/skills/talk-to-write` -- the skill the writing chat loads as its first
-  message (`/talk-to-write`). It defines how the chat reads each message's header
-  (which screen you are on, what you are pointing at), how it turns speech into
-  proposed changes (blend into existing text; new ideas as your own cleaned-up
-  sentences), where documents and notes live, and the app's settings.
-- `.agents/skills/suggest-voice-edits` -- the voice-edit skill: `editing-guide.md`
-  (what makes a good edit, shared with the app's own edit pass),
-  `.agents/skills/suggest-voice-edits/python/suggest_voice_edits_skill/build_voice_bank.py` (builds `data/.apps/talk-to-write/voice/passages.jsonl`
-  from the folders of your writing you list in settings) and `.agents/skills/suggest-voice-edits/python/suggest_voice_edits_skill/find_passages.py`
-  (searches it).
+  `talk-to-write`, which registers the app with `forward_port.py` from `app.toml`
+  and runs the `talk-to-write` console script (the workspace build installs the app
+  as its own uv tool from its `pyproject.toml`), serving on port **8099**.
+- `.agents/skills/talk-to-write` -- how a chat agent helps with a piece: where
+  documents and the writer's spoken history live, and how to propose changes
+  (`POST /api/proposals`), make a document or an HTML page.
+- `.agents/skills/suggest-voice-edits` -- the shared `editing-guide.md` that defines
+  a good edit (read by the app on every Suggest edits round), how to start edits from
+  a chat (`POST /api/suggest`), and an optional tool that builds voice samples from
+  files of the writer's own finished writing.
 
-At runtime: the page talks to the Flask app on 8099. Speech recognition and reading
-replies aloud happen in the browser (the Web Speech API). What you say is posted to
-the app, which forwards it, with a header describing your screen, to one chat it
-creates in the workspace's chat app (loopback, `http://127.0.0.1:8010`), and follows
-that chat's replies so the page can speak them. The chat posts proposed changes back
-to the app's `/api/proposals` endpoint. Voice edits, the speaking-voice summary and
-the talk-back voices call Claude directly through headless `claude -p`. All data
-lives under `data/.apps/talk-to-write/` (documents, media, transcript, histories,
-versions, voice bank, and `settings.json`); the Garden edits the connected notes
-folder directly.
+At runtime there is one program, `talk-to-write`, on port 8099; it keeps running
+after its window closes so Thinking replies can finish. Data lives under
+`data/.apps/talk-to-write/` (override with `TALK_TO_WRITE_DATA_DIR`). Each Thinking
+reply runs a short-lived `codex exec` on the ChatGPT account signed in with Studio
+(found through the chat app's account API on port 8010); Suggest edits runs
+`claude -p` calls in parallel. Neither model process gets direct access to the
+app's data: the app checks each proposed change against the current draft and places
+it in Writing for the writer to accept or skip.
 
 ## Recipe
 
-This template is version `v5`. It is not a fork of the
+This template is version `v6`. It is not a fork of the
 workspace it came from -- it is DERIVED from it by a recipe: include these
 paths, leave these out, apply these published-version rules. An update re-runs
 the recipe against the current workspace and publishes the result as the next
@@ -104,23 +95,26 @@ theirs. Two kinds of entry, handled at different times:
   interactively with the user, after activation.
 
 
-- requires_llm: calls Claude keyless through headless `claude -p` on the workspace's Claude subscription (voice edits use Opus at high effort; the writing chat runs in the workspace chat app on Opus); an adopter with only an API key must switch `claude_p.py` calls to the keyed litellm path per use-ai-integration
+- requires_llm: keyless. Suggest edits calls Claude through `claude -p` on the workspace's Claude subscription (Opus for the whole-piece read, Sonnet for line edits). Thinking (and its essay-intentions memory) instead runs `codex exec` on a ChatGPT subscription signed in through Imbue Studio; without that sign-in, Thinking shows "Connect your ChatGPT subscription in Studio to use Thinking." and the rest of the app still works.
 
 Adaptation:
 
-- **No notes folder is connected.** The Garden tab shows "Connect a notes folder"
-  until one is set. Ask the user whether they keep notes in an Obsidian-style folder
-  (synced into the workspace, for example); if so, set `notes_folder` in
-  `data/.apps/talk-to-write/settings.json` (or the `TALK_TO_WRITE_NOTES_FOLDER`
-  environment variable) and restart the app. If not, the Garden tab can stay unused.
-- **No voice samples are configured.** Voice edits run, but without passages of the
-  user's own writing they are much weaker and carry no "based on your line" quote.
-  Ask the user where their finished writing lives (essays, a blog's markdown, a notes
-  folder), add those folders to `voice_sources` in the settings file with a `kind`
-  each, and run `.agents/skills/suggest-voice-edits/python/suggest_voice_edits_skill/build_voice_bank.py`.
-- **The "who to invite" suggestions** in the talk-back panel (well-known public
-  figures) are the publisher's picks; offer to change them to people the user admires
-  (`ROOM_IDEAS` in `static/app.js` and `IDEAS` in `static/talkback.html`).
+- **ChatGPT sign-in for Thinking.** Thinking needs a ChatGPT (Codex) account signed
+  in with Studio on this workspace; it never uses an API key. Ask the user to sign in
+  with ChatGPT in Studio if they want Thinking; Writing, the Canvas and Suggest edits
+  work without it.
+- **Claude access for Suggest edits.** Suggest edits uses `claude -p` (keyless).
+  On a workspace that reaches Claude only through `ANTHROPIC_API_KEY`, switch
+  `editor.py`'s calls to the keyed path per the use-ai-integration skill, or leave
+  Suggest edits unavailable.
+- **The Canvas starts empty.** No documents, conversations or voice samples ship.
+  The user adds their own writing with `+ New` (or asks a chat to import a draft as a
+  new document).
+- **Voice samples are optional.** Suggest edits follows the draft's own voice by
+  default. If the user wants edits to sound more like their other finished writing,
+  ask which of their own pieces to use and build samples from exactly those files or
+  folders with `.agents/skills/suggest-voice-edits/python/suggest_voice_edits_skill/build_voice_bank.py`
+  (`--source <folder>` / `--file <file>`; `--clear` removes them).
 
 ## Environment
 
@@ -130,7 +124,9 @@ converges it at ITS OWN pinned apt snapshot timestamp, so package versions come
 out consistent with the rest of that agent's environment rather than frozen to
 whatever this publisher happened to have.
 
-Nothing extra -- runs on the stock workspace environment.
+Nothing extra -- runs on the stock workspace environment. (It uses the stock
+`codex` and `claude` CLIs, both installed by the workspace build; Node and npm, also
+stock, are needed only to rebuild `static/editor.js` with `editor/build.sh`.)
 
 ## How to adapt it
 
@@ -175,6 +171,8 @@ This is distinct from "Adaptation history" below, which is the ADOPTERS' log.
 ### v4 (2026-11-23) -- actual desktop and phone views in the README, with the writing conversation beside the essay and a framed phone view
 
 ### v5 (2026-11-25) -- steadier editing position on phones and passage matching that preserves footnote references
+
+### v6 (2026-12-04) -- the current app: Canvas only (the Talk tab, Garden notes folder and talk-back council are gone), a Writing and a Thinking view per document with a discussion-first Thinking partner on a ChatGPT subscription signed in through Studio, suggestions reviewed one sentence-sized change at a time with a reversible original/proposed preview, a deeper Suggest edits pass, optional voice samples, a phone-friendly header, and no demo media
 
 ## Adaptation history
 

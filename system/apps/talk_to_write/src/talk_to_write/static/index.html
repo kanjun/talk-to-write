@@ -2,55 +2,36 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<!-- maximum-scale stops phones zooming in when a text box is tapped (here or in the chat); pinch zoom still works -->
-<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Talk to Write">
 <meta name="theme-color" content="#FBF6EC">
 <title>Talk to Write</title>
 <link rel="icon" href="/icon.svg">
-<link rel="apple-touch-icon" href="/icon.svg">
+<link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials">
+<link rel="apple-touch-icon" href="/pwa/apple-touch-icon.png">
+<meta name="mobile-web-app-capable" content="yes">
+<script>/* Installs as its own app on a phone or computer; only when opened directly, not inside the workspace. */
+if ("serviceWorker" in navigator && window.top === window) navigator.serviceWorker.register("/sw.js").catch(() => {});</script>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;0,6..72,600;1,6..72,400&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="/static/app.css?v={{VERSION}}">
 </head>
 <body data-tab="canvas">
 <nav class="tabs" id="tabs">
-  <button data-tab="talk">Talk</button>
   <button data-tab="canvas" class="on">Canvas</button>
-  <button data-tab="k">Garden</button>
   <button class="close-beside" id="closeBeside" title="Close this side">&times;</button>
-  <button class="gear" id="settingsBtn" title="Settings: how your writing chat talks back"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg></button>
+  <button class="gear" id="settingsBtn" title="Thinking preferences"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg></button>
 </nav>
 
 <div class="panes">
-  <section class="pane" id="talkPane">
-    <div class="room-strip" id="roomStrip"></div>
-    <div class="room-picker" id="roomPicker" hidden>
-      <input id="roomName" placeholder="Anyone, living or not. Type a name, then Enter" autocomplete="off">
-      <div class="ideas" id="roomIdeas"></div>
-      <div class="hint">Your writing chat speaks for them, as an imagined take in their spirit. Your edits stay in your words.</div>
-    </div>
-    <div class="talk-msg" id="talkMsg">Starting your writing chat...</div>
-    <iframe id="chatFrame" title="Writing chat" allow="clipboard-write" hidden></iframe>
-  </section>
-
   <section class="pane" id="sidePane">
     <!-- Canvas list -->
     <div class="view" id="canvasList">
       <div class="list">
+        <div class="empty" id="canvasEmpty" hidden>Your Canvas is empty. Tap + New to start a document, write or paste your draft, then open Thinking to talk it through.</div>
         <ul class="titles" id="canvasItems"></ul>
         <button class="trash-row" data-trash="canvas"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M9 3h6l1 2h4v2H4V5h4zM6 9h12l-1 12H7z"/></svg>Trash <span class="count">0</span></button>
-      </div>
-    </div>
-
-    <!-- Garden list -->
-    <div class="view" id="kList" hidden>
-      <div class="list" id="kScroll">
-        <div class="search"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg><input id="kSearch" type="search" placeholder="Search the Garden" autocomplete="off"></div>
-        <ul class="titles" id="kItems"></ul>
-        <div class="empty" id="kEmpty" hidden></div>
-        <button class="trash-row" data-trash="k"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M9 3h6l1 2h4v2H4V5h4zM6 9h12l-1 12H7z"/></svg>Trash <span class="count">0</span></button>
       </div>
     </div>
 
@@ -75,20 +56,22 @@
       <iframe class="page-frame" id="pageFrame" sandbox="allow-scripts allow-popups" title="Page"></iframe>
     </div>
 
-    <!-- A document or garden note -->
+    <!-- A document -->
     <div class="view" id="docView" hidden>
       <div class="doc-bars" id="docBars">
       <div class="doc-bar">
         <button class="back" data-back><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M15 5l-7 7 7 7"/></svg><span class="back-label">Canvas</span></button>
-        <span class="public" id="publicTag" hidden title="This note is marked public (publish: true): if you publish your notes somewhere, changes to it may go live there">Public</span>
         <span class="spacer"></span>
+        <span class="entry-title" id="entryTitle"></span>
         <span class="status hide-m" id="saveStatus"></span>
+        <nav class="entry-modes" aria-label="Entry view" role="tablist">
+          <button id="writingTab" role="tab" aria-selected="true" aria-controls="docScroll">Writing</button>
+          <button id="thinkingTab" role="tab" aria-selected="false" aria-controls="thinkingView">Thinking</button>
+        </nav>
+        <button class="btn icon entry-split-toggle" id="entrySplit" aria-label="Show Writing and Thinking side by side" title="Show Writing and Thinking side by side" aria-pressed="false"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M13 4v16"/></svg></button>
         <a class="btn icon hide-m" id="sourceLink" hidden target="_blank" rel="noopener" title="Open the original">Original</a>
-        <button class="btn icon" id="historyBtn" title="Version history"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M3.5 12a8.5 8.5 0 1 0 2.5-6"/><path d="M3 4v4h4"/><path d="M12 7.5V12l3 2"/></svg></button>
-        <button class="btn icon beside-btn" id="besideBtn" title="Open another document side by side"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16"/></svg></button>
-        <button class="btn icon" id="fullBtn" title="Full screen"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg></button>
         <button class="btn" id="sugBtn">Suggest edits</button>
-        <button class="btn icon" data-delete title="Move to Trash"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M9 3h6l1 2h4v2H4V5h4zM6 9h12l-1 12H7z"/></svg></button>
+        <details class="document-menu"><summary aria-label="Document actions" title="Document actions"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="19" cy="12" r="1.5"/></svg></summary><div><button id="intentionsBtn">Essay intentions</button><button id="historyBtn">Version history</button><button id="besideBtn" class="beside-btn">Open side by side</button><button id="fullBtn">Full screen</button><button data-delete>Move to Trash</button></div></details>
       </div>
       <div class="toolbar" id="toolbar">
         <span class="fmt">
@@ -110,11 +93,27 @@
         <button class="btn primary" id="restoreBtn" hidden>Restore this version</button>
       </div>
       </div>
+      <div class="entry-workspace" id="entryWorkspace">
       <div class="doc-scroll" id="docScroll">
         <ul class="titles" id="historyList" hidden></ul>
         <article id="article"></article>
         <input class="doc-title-input" id="titleInput" hidden placeholder="Title">
         <div class="mdsrc" id="mdsrc" hidden></div>
+      </div>
+      <div id="entryDivider" role="separator" aria-label="Resize Writing and Thinking" aria-orientation="vertical" aria-valuemin="35" aria-valuemax="70" aria-valuenow="60" tabindex="0"></div>
+      <section class="thinking-view" id="thinkingView" role="tabpanel" aria-labelledby="thinkingTab">
+        <h1 class="thinking-title" id="thinkingTitle"></h1>
+        <div class="thinking-messages" id="thinkingMessages"><div class="thinking-thread" id="thinkingThread" aria-live="polite"></div></div>
+        <div class="thinking-composer">
+          <div class="thinking-selection" id="thinkingSelection" hidden><blockquote id="thinkingQuote"></blockquote><button id="clearThinkingSelection" aria-label="Remove selected passage" title="Remove selected passage">&times;</button></div>
+          <div class="thinking-status-row"><span id="thinkingStatus" role="status"></span><button class="btn" id="thinkingCancel" hidden>Stop</button><button class="btn" id="thinkingRetry" hidden>Retry</button></div>
+          <div id="thinkingAttachments" class="thinking-attachments" hidden></div>
+          <div class="thinking-compose-row">
+            <textarea id="thinkingInput" rows="1" aria-label="Message about this piece" placeholder="Write a message…"></textarea>
+            <div class="thinking-compose-tools"><button id="thinkingAttach" title="Attach images" aria-label="Attach images"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8" cy="8" r="1.5"/><path d="m3 16 5-5 5 5 3-3 5 5"/></svg></button><input id="thinkingImageInput" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden><select id="thinkingModel" aria-label="Thinking model"></select><button class="btn primary" id="thinkingSend" aria-label="Send message" title="Send message (⌘ / Ctrl + Enter)"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5m-6 6 6-6 6 6"/></svg></button></div>
+          </div>
+        </div>
+      </section>
       </div>
       <input type="file" id="fileInput" hidden>
     </div>
@@ -136,7 +135,7 @@
     <span class="label">Settings</span>
   </div>
   <div class="settings-body">
-    <h2>How your writing chat talks back</h2>
+    <h2>How Thinking responds</h2>
     <p class="hint">These change what it says back to you. Your words in the edits it proposes stay yours.</p>
     <div class="set-label">Mode</div>
     <div class="set-modes" id="setModes"></div>
@@ -158,9 +157,16 @@
   </div>
 </div>
 
+<dialog id="intentionsDialog" class="intentions-dialog" aria-labelledby="intentionsHeading">
+  <header><h2 id="intentionsHeading">Intentions for this essay</h2><button id="intentionsClose" class="btn" aria-label="Close essay intentions">Close</button></header>
+  <div id="intentionsContent" class="intentions-content" aria-live="polite"></div>
+</dialog>
 <script>window.PAGE_VERSION = "{{VERSION}}";</script>
 <script src="/static/editor.js?v={{VERSION}}"></script>
+<script src="/static/thinking-images.js?v={{VERSION}}"></script>
+<script src="/static/thinking.js?v={{VERSION}}"></script>
 <script src="/static/app.js?v={{VERSION}}"></script>
 {{SHELL_PAGE_SCRIPT}}
+
 </body>
 </html>

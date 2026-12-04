@@ -1,5 +1,6 @@
 name = "talk-to-write"
 display_name = "Talk to Write"
+description = "Write on a Canvas, think each document through in its own conversation, and review suggested edits in your own voice."
 icon = "icon.svg"
 priority = "user"
 program = "talk-to-write"
@@ -8,7 +9,7 @@ program = "talk-to-write"
 # the life of the workspace. Set false if the app does work between requests
 # (a background thread, a poller, a scheduled refresh, a subscription to an
 # outside service, a job that outlives the window): a stop loses that work.
-# Kept running: it is used from a phone (no window), and it follows the chat's replies.
+# Kept running: Thinking replies must finish after the app window closes.
 stop_when_no_windows = false
 
 # How update-app boots a throwaway preview of this app: on a free port, over a

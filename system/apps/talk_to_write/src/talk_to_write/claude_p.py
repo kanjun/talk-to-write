@@ -428,13 +428,22 @@ def _parse_result(data: object) -> ClaudeResult:
 
 
 def _run_blocking(
-    argv: Sequence[str], *, env: Mapping[str, str], cwd: str | None
+    argv: Sequence[str],
+    *,
+    env: Mapping[str, str],
+    cwd: str | None,
+    stdin_text: str | None = None,
 ) -> ClaudeResult:
-    """Run ``claude -p`` synchronously and parse its JSON. Raises on failure."""
+    """Run ``claude -p`` synchronously and parse its JSON. Raises on failure.
+
+    ``stdin_text`` carries a prompt too long for one command-line argument (the system caps
+    one at 128 KiB); pass an argv with no prompt after ``--`` and claude -p reads it from stdin.
+    """
     proc = subprocess.run(
         list(argv),
         # A service's inherited stdin never closes, and claude -p waits 3s for it.
-        stdin=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL if stdin_text is None else None,
+        input=stdin_text,
         capture_output=True,
         text=True,
         env=dict(env),

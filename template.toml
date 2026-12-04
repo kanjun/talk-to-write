@@ -8,33 +8,38 @@ format = "v2"
 [template]
 slug = "talk-to-write"
 title = "Talk to Write"
-description = "Talk out loud and turn the best of what you say into essays in your own voice"
+description = "Think through your writing, speak your ideas, and review edits in your own voice"
 thumbnail = "template.svg"
-version = "v5"
+version = "v6"
 
 # How this template is DERIVED from the workspace it came from. An
 # update re-runs this recipe rather than diffing two repos, which is what
 # keeps an exclusion excluded even though the thing still exists upstream.
 [recipe]
-include = ["system/apps/talk_to_write", "system/supervisord.conf.d/talk-to-write.conf", ".agents/skills/talk-to-write", ".agents/skills/suggest-voice-edits", "docs/demo/talk-to-write.gif", "docs/demo/talk-to-write.png", "docs/demo/talk-to-write-desktop-phone.png", "docs/demo/talk-to-write-desktop.png", "docs/demo/talk-to-write-mobile.png"]
+include = ["system/apps/talk_to_write", "system/supervisord.conf.d/talk-to-write.conf", ".agents/skills/talk-to-write", ".agents/skills/suggest-voice-edits"]
 data_include = []
 exclude = [
-    "data/.apps/talk-to-write (the publisher's documents, chats, recordings, histories and voice bank)",
-    "data/memories (the publisher's voice notes)",
-    "the publisher's notes folder and its synced-folder path (the Garden's folder is a setting with no default)",
-    "the publisher's voice-sample folders and the file-name deny and allow lists tuned to them in build_voice_bank.py",
-    "the voice-bank readers for the publisher's private chat-export and meeting-recording formats",
+  "data/ -- no runtime data ships: documents, pages, media, trash, versions, suggestions, transcripts, thread histories, Thinking conversations and runs, essay intentions, editor reads, voice samples, settings, screen state",
+  "the notes-folder (second category) integration: its module, list tab, search, rename, embeds, public tag and routes are removed from system/apps/talk_to_write; Canvas is the only category",
+  "the talk-back prototype page and its persona/council discussion endpoint (talkback.html, /talkback, /api/talkback); only the reply-style settings remain",
+  "the background speaking-voice summary (speaking.py) that rewrote a voice profile nothing in the app reads",
+  "Thinking.rename and Versions.move, which only served notes-folder renames",
+  "the publisher's voice-bank readers (website, notes vaults, chat and recording exports) and their allow/deny lists in build_voice_bank.py",
+  "every other app, skill, routine and service of the source workspace",
+  "demo media under docs/demo (screenshots and recordings of the publisher's writing shipped in v3-v5); removed from the tree and README",
 ]
 modification_rules = [
-    "replace the publisher's name and pronouns everywhere (UI copy, prompts, skills, docstrings, tests) with a neutral 'the user' / 'you' / 'they'",
-    "make the Garden's notes folder a setting (TALK_TO_WRITE_NOTES_FOLDER or notes_folder in the app's settings.json) with no default, and show a 'connect a notes folder' message when it is unset",
-    "rename the publisher-named notes tab to 'Garden' everywhere (UI, API routes, side names, comments, skill text)",
-    "remove every link to or mention of the publisher's personal site; describe a note marked publish: true only as 'marked public'",
-    "make voice-sample sources a setting (voice_sources in the app's settings.json) with no default; with none set, voice edits run without voice examples",
-    "remove hardcoded paths under the publisher's home folder, references to the publisher's memory files, quoted passages of the publisher's writing, and the publisher's essay titles, except the explicitly user-authorized rendered demonstration media under docs/demo and its README caption",
-    "replace real people's names in examples and test fixtures with invented names",
-    "remove hard dependencies on the publisher's other apps (website editor, knowledge corpus and the like)",
-    "preserve the explicitly user-authorized README demonstration of Who does your AI serve? and selected writing-conversation response as rendered GIF/PNG demonstration media only; do not include the source essay, raw drafts, raw chats, writing history, voice samples, or other personal data",
+  "no demo media: no screenshots, recordings or rendered excerpts of the publisher's writing ship in the tree or the README",
+  "packaging fits this template's workspace: the app is a member of the root uv workspace, so it carries no lockfile or uv source pins of its own (it inherits the root's), and its supervisord program runs the console script the workspace build installs as the app's own uv tool",
+  "Canvas is the only category: remove any second category, notes-folder integration or route that could read a folder outside the app's data directory; unknown sides and saved hashes fall back to the Canvas list",
+  "no publisher identity anywhere in included code, prompts, comments, docs, fixtures or assets: no names, gendered pronouns for the writer, personal preferences, private paths, domains, essay titles or passages, or conversation extracts",
+  "test fixtures and examples use invented text only",
+  "Thinking prompt keeps its general writing craft (cited writer quotations with sources, reader knowledge and earned argument, movement and tension, whole-essay judgment, discussion first when exploring, direct edits when asked) and adapts to each writer's own draft, comments and stated preferences instead of prescribing one person's voice or emotional register",
+  "voice samples are optional with an empty default; the sample builder reads only folders or files named on its command line and has no default sources or export-specific readers",
+  "Suggest edits and Thinking work with no samples, using the current draft and the writer's own words",
+  "remove features absent from the current UI rather than shipping them dormant",
+  "the talk-to-write skill describes the current Canvas-only app for a chat agent helping the writer, not an in-app spoken chat",
+  "start with an empty Canvas; any onboarding copy uses invented examples",
 ]
 
 # Everything an adopter must deal with before this is really theirs.
@@ -61,18 +66,23 @@ modification_rules = [
 
 [requirements.llm]
 method = "keyless"
+note = "Suggest edits calls Claude via claude -p on the workspace subscription; on a keyed-only workspace switch editor.py to the keyed path per use-ai-integration. Thinking and essay intentions run codex exec on a ChatGPT subscription signed in through Imbue Studio (no API key)."
 
 [[requirements.adaptation]]
-summary = "no notes folder is connected, so the Garden tab is empty"
-resolution = "ask whether the user keeps an Obsidian-style notes folder; if so set notes_folder in data/.apps/talk-to-write/settings.json (or TALK_TO_WRITE_NOTES_FOLDER) and restart the app"
+summary = "Thinking needs a ChatGPT (Codex) subscription signed in with Studio"
+resolution = "ask the user to sign in with ChatGPT in Studio if they want Thinking; Writing, the Canvas and Suggest edits work without it"
 
 [[requirements.adaptation]]
-summary = "no voice samples are configured, so voice edits are much weaker and carry no quote"
-resolution = "ask where the user's finished writing lives, list those folders under voice_sources in the settings file with a kind each, and run build_voice_bank.py"
+summary = "Suggest edits uses keyless Claude access (claude -p)"
+resolution = "on a workspace that reaches Claude only through ANTHROPIC_API_KEY, switch editor.py to the keyed path per use-ai-integration"
 
 [[requirements.adaptation]]
-summary = "the talk-back 'who to invite' suggestions are the publisher's picks of public figures"
-resolution = "offer to replace ROOM_IDEAS in static/app.js and IDEAS in static/talkback.html with people the user admires"
+summary = "the Canvas starts empty: no documents, conversations or voice samples ship"
+resolution = "the user adds their own writing with + New, or asks a chat to import a draft as a new document"
+
+[[requirements.adaptation]]
+summary = "voice samples are optional and none ship"
+resolution = "if the user wants edits closer to their other finished writing, ask which of their own pieces to use and run build_voice_bank.py with --source/--file for exactly those; --clear removes them"
 
 # What the included code needs INSTALLED. apt takes bare names: versions
 # are a function of the apt snapshot timestamp, so replaying names at the

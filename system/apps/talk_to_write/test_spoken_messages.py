@@ -1,106 +1,49 @@
+import json
 import os
 import tempfile
 
-# Everything the app writes while these run goes to a throwaway folder, never their data.
+# Everything the app writes while these run goes to a throwaway folder, never real writing.
 os.environ["TALK_TO_WRITE_DATA_DIR"] = tempfile.mkdtemp(prefix="ttw-test-", dir="/var/tmp")
 
-from talk_to_write import runner  # noqa: E402
+from talk_to_write import editor, runner  # noqa: E402
 
-ESSAY = '---\ntitle: "The quiet hour"\n---\n\nFirst paragraph.\n\nThe streets are empty. Even the birds sound careful.\n\nLast paragraph.\n'
-
-
-def _say(monkeypatch, context):
-    sent = []
-    monkeypatch.setattr(runner.chat, "send", sent.append)
-    monkeypatch.setattr(runner, "read_item", lambda side, kind, item_id: (ESSAY, 0.0))
-    reply = runner.app.test_client().post("/api/say", json={"text": "I don't love this.", "context": context})
-    assert reply.status_code == 200
-    return sent[0]
+ESSAY = '---\ntitle: "Notes on a slow kettle"\n---\n\nFirst paragraph.\n\nThe kettle takes forever. Waiting became the ritual.\n\nLast paragraph.\n'
 
 
-def test_the_chat_is_asked_to_read_the_whole_essay_without_it_filling_the_chat(monkeypatch):
-    message = _say(
-        monkeypatch,
-        {
+def test_spoken_selection_goes_to_the_essays_thinking_chat(monkeypatch):
+    received = []
+    monkeypatch.setattr(runner, "read_item", lambda *args: (ESSAY, 0.0))
+
+    def submit(side, kind, item_id, text, request_id, **kwargs):
+        received.append((side, kind, item_id, text, kwargs))
+        return {"entry": {"side": side, "kind": kind, "id": item_id}, "messages": []}
+
+    monkeypatch.setattr(runner.thinking, "submit", submit)
+    context = {
             "side": "canvas",
             "view": "doc",
-            "item": {"kind": "doc", "id": "the-quiet-hour", "title": "The quiet hour"},
-            "pointing": {"what": "text", "text": "birds sound careful", "in_passage": "The streets are empty. Even the birds sound careful."},
-        },
-    )
-    assert "Before replying, read the whole document as it is now" in message
-    assert "the-quiet-hour.md" in message and 'Pointing at: "birds sound careful"' in message
-    assert "First paragraph." not in message and "Last paragraph." not in message
-    assert message.endswith("\n\nI don't love this.")
+            "item": {"kind": "doc", "id": "slow-kettle", "title": "Notes on a slow kettle"},
+            "pointing": {"what": "text", "text": "takes forever", "in_passage": "The kettle takes forever. Waiting became the ritual."},
+        }
+    response = runner.app.test_client().post("/api/say", json={"text": "I don't love this.", "context": context, "cid": "spoken-selection"})
+    assert response.status_code == 200
+    assert response.get_json()["thinking"]["entry"]["id"] == "slow-kettle"
+    side, kind, item_id, text, options = received[0]
+    assert (side, kind, item_id, text) == ("canvas", "doc", "slow-kettle", "I don't love this.")
+    assert options["context"]["pointing"] == context["pointing"]
+    assert options["how"] == "spoken"
+    assert "First paragraph." in runner.thinking_entry(side, kind, item_id)["body"]
+    assert "Last paragraph." in runner.thinking_entry(side, kind, item_id)["body"]
 
 
-def test_no_document_is_sent_from_a_list(monkeypatch):
-    message = _say(monkeypatch, {"side": "canvas", "view": "list"})
-    assert "read the whole document" not in message
-    assert message.endswith("\n\nI don't love this.")
-
-
-def _record(at, item_id, text, how="spoken", side="canvas"):
-    return {"at": at, "how": how, "text": text, "context": {"side": side, "view": "doc", "item": {"kind": "doc", "id": item_id, "title": item_id.title()}}}
-
-
-def test_coming_back_to_an_essay_brings_its_whole_history(monkeypatch, tmp_path):
-    from talk_to_write import threads
-
-    monkeypatch.setattr(runner, "DATA_DIR", tmp_path)
-    (tmp_path / "canvas").mkdir()
-    for name in ("essay.md", "essay-narrative-map.html", "other.md"):
-        (tmp_path / "canvas" / name).write_text("x")
-    records = [
-        _record("2026-10-27T20:00:00Z", "essay-narrative-map", "Map: end the first section on the walk home.", how="typed"),
-        _record("2026-10-28T10:00:00Z", "essay", "Stillness, not silence."),
-        _record("2026-10-28T11:00:00Z", "other", "Rain changes the route."),
-        _record("2026-10-28T12:00:00Z", "essay", "Now this line."),
-    ]
-    monkeypatch.setattr(runner.store, "transcript", lambda: records)
-    past = runner.history_on_switch(records[-1]["context"])
-    assert past.startswith("The user has just come back to this piece") and past.rstrip().count("\n") == 1
-    assert str((tmp_path / "threads" / "essay.md").resolve()) in past
-    assert "canvas/essay-narrative-map" in past and "Stillness" not in past
-    thread = (tmp_path / "threads" / "essay.md").read_text()
-    assert "Map: end the first section on the walk home." in thread and "Stillness, not silence." in thread
-    assert thread.index("Map:") < thread.index("Stillness") and "Rain" not in thread
-
-    # Still on the same piece (the map counts): nothing to reload.
-    records.append(_record("2026-10-28T12:05:00Z", "essay-narrative-map", "And here."))
-    assert runner.history_on_switch(records[-1]["context"]) == ""
-
-    # Linked documents share one history.
-    threads.link(tmp_path, ["canvas/other", "k/Notes on mornings"])
-    records.append(_record("2026-10-28T13:00:00Z", "Notes on mornings", "Care.", side="garden"))
-    past = runner.history_on_switch(records[-1]["context"])
-    assert "other.md" in past
-    thread = (tmp_path / "threads" / "other.md").read_text()
-    assert "Rain changes the route." in thread and "Care." in thread and "Stillness" not in thread
-
-
-def test_what_she_types_is_kept_with_where_she_was(monkeypatch, tmp_path):
-    import json
-
-    monkeypatch.setattr(runner, "DATA_DIR", tmp_path)
-    kept = []
-    monkeypatch.setattr(runner.store, "record", lambda text, context, how: kept.append((text, context, how)))
-    monkeypatch.setattr(runner, "refresh_threads", lambda context: [])
-    context = {"side": "canvas", "view": "doc", "item": {"kind": "doc", "id": "essay", "title": "Essay"}}
-    (tmp_path / "screen.json").write_text(json.dumps({"context": context}))
-    runner.record_typed("I meant ickiness.")
-    assert kept == [("I meant ickiness.", context, "typed")]
-
-
-def test_only_her_own_typing_counts():
-    from talk_to_write.chat_bridge import ChatBridge
-
-    bridge = ChatBridge(runner.DATA_DIR / "chat-test.json")
-    heard = []
-    bridge.on_typed(heard.append)
-    for i, said in enumerate(["[Talk to Write | spoken]\nhi", "/talk-to-write", "<local-command-stdout>x", "Context was compacted", "I meant ickiness."]):
-        bridge._handle({"type": "user_message", "event_id": str(i), "content": said}, set())
-    assert heard == ["I meant ickiness."]
+def test_speech_outside_an_essay_does_not_start_a_general_agent(monkeypatch):
+    calls = []
+    monkeypatch.setattr(runner.thinking, "submit", lambda *args, **kwargs: calls.append(args))
+    response = runner.app.test_client().post("/api/say", json={"text": "My thought", "context": {"view": "list"}})
+    assert response.status_code == 400
+    assert "Open a document" in response.get_json()["error"]
+    assert calls == []
+    assert runner.app.test_client().get("/api/chat").status_code == 404
 
 
 def test_suggested_edits_match_visible_passages_without_losing_footnotes(monkeypatch):
@@ -109,8 +52,8 @@ def test_suggested_edits_match_visible_passages_without_losing_footnotes(monkeyp
     monkeypatch.setattr(runner.editor, "start", lambda *args: calls.append(args) or 1)
     monkeypatch.setattr(runner.hub, "publish", lambda event: None)
     client = runner.app.test_client()
-    for label in ("1", "opening-hours"):
-        passage = f"The museum opens early on weekends and lets visitors reserve tickets online.[^{label}] This makes planning a visit easier."
+    for label in ("1", "kettle-history"):
+        passage = f"The kettle sat on the stove all morning, humming but never boiling.[^{label}] Nobody minded the wait."
         document = f"---\ntitle: Essay\n---\n\nBefore.\n\n{passage}\n\nAfter."
         monkeypatch.setattr(runner, "read_item", lambda *args: (document, 0.0))
         visible = passage.replace(f"[^{label}]", "")
@@ -120,6 +63,49 @@ def test_suggested_edits_match_visible_passages_without_losing_footnotes(monkeyp
         assert passage in calls[-1][3]
     # A genuine numeral is meaningful text, not a footnote marker to discard.
     count = len(calls)
-    response = client.post("/api/suggest", json={"id": "essay", "scope": "The museum opens 1 early on weekends"})
+    response = client.post("/api/suggest", json={"id": "essay", "scope": "The kettle sat 1 on the stove all morning"})
     assert response.status_code == 400
     assert len(calls) == count
+
+
+def test_a_long_edit_prompt_goes_in_on_stdin_with_the_writers_samples(monkeypatch, tmp_path):
+    (tmp_path / "voice").mkdir()
+    bank = tmp_path / "voice" / "passages.jsonl"
+    sample = " ".join(f"word{i}" for i in range(30000))  # well past one argument's 128 KiB
+    bank.write_text(json.dumps({"text": sample, "title": "A sample piece", "kind": "essay"}) + "\n")
+    seen = {}
+
+    class Done:
+        returncode, stderr = 0, ""
+        stdout = json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": '{"edits": []}',
+                             "total_cost_usd": 0.0, "usage": {"input_tokens": 1, "output_tokens": 1}})
+
+    def fake_run(argv, *, input, **kwargs):
+        seen["argv"], seen["stdin"] = argv, input
+        return Done()
+
+    monkeypatch.setattr(editor.subprocess, "run", fake_run)
+    edits = editor.Editor(tmp_path).edit_section("A short section.", "A title", "Guide.", False)
+    assert edits == []
+    assert max(len(a) for a in seen["argv"]) < 128 * 1024
+    assert "word29999" in seen["stdin"] and "A sample piece" in seen["stdin"]
+
+
+def test_without_samples_edits_follow_the_drafts_own_voice(tmp_path):
+    prompt = editor.build_prompt("A section.", "A title", editor.PassageBank(tmp_path / "none.jsonl").voice_sample(), [], False)
+    assert "No samples of the writer's other writing were supplied" in prompt
+    assert "<section>\nA section.\n</section>" in prompt
+
+
+def test_removed_categories_are_refused(monkeypatch):
+    client = runner.app.test_client()
+    assert client.get("/talkback").status_code == 404
+    response = client.get("/api/doc?side=notes&kind=note&id=anything")
+    assert response.status_code == 400
+    assert client.post("/api/thinking", json={"side": "notes", "kind": "note", "id": "x", "text": "hi", "request_id": "r1"}).status_code == 400
+
+
+def test_attachment_script_is_served():
+    response = runner.app.test_client().get('/static/thinking-images.js')
+    assert response.status_code == 200
+    assert b'class ThinkingAttachments' in response.data

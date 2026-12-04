@@ -1,21 +1,17 @@
 """Talk to Write: talk out loud and turn the best of what you say into writing in your own voice.
 
-Three parts, one page:
+Writing and conversation, on one page:
 
-- Talk: the workspace chat app's page for one ongoing writing chat, shown in a frame.
-  Everything the user says into the mic goes to that chat with where the user is (which list,
-  which document) and what the user is pointing at.
 - Canvas: documents (markdown) and pages (HTML the agent made) under DATA_DIR.
-- Garden: the user's notes folder (an Obsidian-style vault), read and edited in place.
+- Thinking: each document's spoken and typed conversation, with the whole draft,
+  selected passage, recent discussion and essay intentions on every reply.
+- Suggest edits: an editor's read and line edits for the writer to accept or skip.
 
-The agent works through the ``talk-to-write`` skill: it edits the Canvas files and
-garden notes directly and posts suggested edits to ``/api/suggestions``.
+Thinking submits suggestions for the writer to accept in Writing.
 
-Services run from /home/user/workspace (the repo root). Persistent state lives under
-``DATA_DIR`` (``TALK_TO_WRITE_DATA_DIR`` overrides it; never hardcode the path), the
-port is ``PORT`` (``TALK_TO_WRITE_PORT``), and the Garden's notes folder is a setting with no
-default (``TALK_TO_WRITE_NOTES_FOLDER``, or ``notes_folder`` in ``DATA_DIR/settings.json``;
-see ``garden.notes_folder``).
+Services run from the workspace repo root. Persistent state lives under ``DATA_DIR``
+(``TALK_TO_WRITE_DATA_DIR`` overrides it; never hardcode the path) and the port is
+``PORT`` (``TALK_TO_WRITE_PORT``).
 """
 
 import hashlib
@@ -26,6 +22,9 @@ import re
 import secrets
 import threading
 import time
+import atexit
+import signal
+import sys
 from pathlib import Path
 
 from flask import (
@@ -39,12 +38,9 @@ from flask import (
 )
 from werkzeug.serving import run_simple
 
-from talk_to_write import talkback, threads
-from talk_to_write.chat_bridge import ChatBridge, ChatError
+from talk_to_write import footnotes, talkback, threads
 from talk_to_write.editor import Editor
-from talk_to_write.garden import Garden, GardenError, is_public, notes_folder
 from talk_to_write.render import render
-from talk_to_write.speaking import SpeakingVoice
 from talk_to_write.store import (
     FRONTMATTER,
     Store,
@@ -54,11 +50,14 @@ from talk_to_write.store import (
     set_title,
 )
 from talk_to_write.versions import Versions
+from talk_to_write.codex_completion import ThinkingError
+from talk_to_write.thinking import Thinking
+from talk_to_write.thinking_images import MAX_IMAGE_BYTES
+from talk_to_write.thinking_context import history_messages
+from talk_to_write.paragraph_edits import split_suggestions
 
 DATA_DIR = Path(os.environ.get("TALK_TO_WRITE_DATA_DIR", "data/.apps/talk-to-write"))
 PORT = int(os.environ.get("TALK_TO_WRITE_PORT", "8099"))
-APPS_REGISTRY = Path("data/.state/apps.toml")
-OWN_NAME = "talk-to-write"
 
 SHELL_STATIC_MODULES_DIR = Path(
     "system/apps/system_interface/imbue/system_interface/static/_static"
@@ -84,13 +83,10 @@ SENTENCE = re.compile(r"[^.!?\n]+[.!?]*")
 
 app = Flask("talk_to_write", static_folder=None)
 store = Store(DATA_DIR)
-garden = Garden(notes_folder(DATA_DIR))
-chat = ChatBridge(DATA_DIR / "chat.json")
 versions = Versions(DATA_DIR / "versions")
 editor = Editor(DATA_DIR)
-speaking = SpeakingVoice(DATA_DIR / "voice")
 # (side, id) -> mtime of the app's own last write, so the change watcher can tell
-# the app's writes (theirs) from everyone else's (the agent's, or another app's).
+# the app's writes (the writer's) from everyone else's (the agent's, or another app's).
 own_writes: dict[tuple[str, str], float] = {}
 
 
@@ -99,8 +95,7 @@ def fail(message: str, status: int = 400) -> tuple[Response, int]:
 
 
 @app.errorhandler(StoreError)
-@app.errorhandler(GardenError)
-@app.errorhandler(ChatError)
+@app.errorhandler(ThinkingError)
 def plain_error(err: Exception) -> tuple[Response, int]:
     return fail(str(err))
 
@@ -117,7 +112,7 @@ def page_version() -> str:
         int(
             max(
                 (STATIC_DIR / n).stat().st_mtime
-                for n in ("app.js", "app.css", "editor.js", "index.html")
+                for n in ("app.js", "app.css", "editor.js", "index.html", "thinking.js", "thinking-images.js")
             )
         )
     )
@@ -138,31 +133,6 @@ def index() -> Response:
     return Response(page, mimetype="text/html", headers={"Cache-Control": "no-cache"})
 
 
-@app.route("/talkback")
-def talkback_page() -> Response:
-    """Prototype: a partner that talks back, steered by modes and dials, or a council."""
-    page = (STATIC_DIR / "talkback.html").read_text()
-    page = page.replace("{{SHELL_PAGE_SCRIPT}}", SHELL_PAGE_SCRIPT)
-    return Response(page, mimetype="text/html", headers={"Cache-Control": "no-cache"})
-
-
-@app.route("/api/talkback", methods=["POST"])
-def talkback_reply() -> Response | tuple[Response, int]:
-    data = request.get_json(force=True)
-    messages = [m for m in data.get("messages", []) if (m.get("text") or "").strip()]
-    if not messages or messages[-1].get("role") != "me":
-        return fail("Say something first.")
-    room = [n.strip() for n in data.get("room", []) if n.strip()][:4]
-    out = {
-        "mode": data.get("mode", "off"),
-        "turns": talkback.discussion(room, data.get("mode", "off"), data.get("dials") or {}, messages),
-    }
-    if all("error" in t for t in out["turns"]):
-        return fail("No answer came back.", 502)
-    talkback.keep(DATA_DIR, {"asked": data, **out})
-    return jsonify(out)
-
-
 @app.route("/api/talk-settings")
 def get_talk_settings() -> Response:
     return jsonify(talkback.load_settings(DATA_DIR))
@@ -170,21 +140,13 @@ def get_talk_settings() -> Response:
 
 @app.route("/api/talk-settings", methods=["PUT"])
 def put_talk_settings() -> Response:
-    before = talkback.load_settings(DATA_DIR)["room"]
     saved = talkback.save_settings(DATA_DIR, request.get_json(force=True))
-    note = talkback.room_note(before, saved["room"])
-    if note:
-        # Typed messages reach the chat without the app, so tell it who's here now.
-        try:
-            chat.send(note)
-        except ChatError:
-            pass  # it reads the settings file on its next message anyway
     return jsonify(saved)
 
 
 @app.route("/static/<name>")
 def static_file(name: str) -> Response:
-    if name not in {"app.js", "app.css", "editor.js"}:
+    if name not in {"app.js", "app.css", "editor.js", "thinking.js", "thinking-images.js"}:
         abort(404)
     return send_file((STATIC_DIR / name).absolute(), max_age=0)
 
@@ -192,6 +154,50 @@ def static_file(name: str) -> Response:
 @app.route("/icon.svg")
 def icon() -> Response:
     return send_file(ICON, mimetype="image/svg+xml")
+
+
+PWA_DIR = STATIC_DIR / "pwa"
+PWA_MANIFEST = {
+    "name": "Talk to Write",
+    "short_name": "Talk to Write",
+    "id": "/",
+    "start_url": "/",
+    "scope": "/",
+    "display": "standalone",
+    "background_color": "#FBF6EC",
+    "theme_color": "#FBF6EC",
+    "icons": [
+        {"src": "/pwa/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+        {"src": "/pwa/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"},
+        {"src": "/pwa/icon-maskable-192.png", "sizes": "192x192", "type": "image/png", "purpose": "maskable"},
+        {"src": "/pwa/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"},
+    ],
+}
+
+
+@app.route("/manifest.webmanifest")
+def pwa_manifest() -> Response:
+    """What a phone or computer reads to install Talk to Write as its own app: name, colours, icons."""
+    response = jsonify(PWA_MANIFEST)
+    response.mimetype = "application/manifest+json"
+    return response
+
+
+@app.route("/sw.js")
+def pwa_worker() -> Response:
+    """The installed app's background worker, served from the top so it covers every page."""
+    response = send_file((PWA_DIR / "sw.js").absolute(), mimetype="text/javascript", max_age=0)
+    response.headers["Service-Worker-Allowed"] = "/"
+    return response
+
+
+@app.route("/pwa/<name>")
+def pwa_icon(name: str) -> Response:
+    """The installed app's icons."""
+    path = (PWA_DIR / name).resolve()
+    if path.parent != PWA_DIR.resolve() or not path.is_file() or path.suffix not in (".png", ".svg"):
+        abort(404)
+    return send_file(path, max_age=86400)
 
 
 @app.route("/_static/<basename>")
@@ -213,25 +219,6 @@ def health() -> Response:
 def media(name: str) -> Response:
     path = (store.media / name).resolve()
     if path.parent != store.media.resolve() or not path.is_file():
-        abort(404)
-    return send_file(path, conditional=True)
-
-
-_attachments: dict[str, Path] = {}
-
-
-@app.route("/garden-file/<path:name>")
-def garden_file(name: str) -> Response:
-    """An image or other file a garden note embeds with ![[name]]."""
-    key = Path(name).name.lower()
-    if key not in _attachments:
-        for dirpath, dirnames, filenames in os.walk(garden.root):
-            dirnames[:] = [d for d in dirnames if not d.startswith(".")]
-            for f in filenames:
-                if not f.endswith(".md"):
-                    _attachments.setdefault(f.lower(), Path(dirpath) / f)
-    path = _attachments.get(key)
-    if not path or not path.is_file():
         abort(404)
     return send_file(path, conditional=True)
 
@@ -261,58 +248,8 @@ def canvas_new() -> Response:
     return jsonify({"id": store.create_doc(title)})
 
 
-@app.route("/api/garden")
-def garden_list() -> Response:
-    if not garden.available():
-        return jsonify(
-            {"available": False, "connected": garden.connected, "items": [], "trash": 0}
-        )
-    q = (request.args.get("q") or "").strip().lower()
-    notes = garden.search(q) if q else garden.notes()
-    items = [
-        {"id": n.id, "title": n.title, "public": n.public, "modified": n.modified}
-        for n in notes
-    ]
-    return jsonify({"available": True, "items": items, "trash": len(garden.trash())})
-
-
-@app.route("/api/garden/resolve")
-def resolve_note() -> Response:
-    name = (request.args.get("name") or "").strip().lower()
-    for n in garden.notes():
-        if n.title.lower() == name or n.id.lower() == name:
-            return jsonify({"id": n.id})
-    return jsonify({"id": None})
-
-
-@app.route("/api/garden/rename", methods=["POST"])
-def rename_note() -> Response:
-    """Retitle a garden note: its file, every link to it, and what the app keeps about it."""
-    data = request.get_json(force=True)
-    old_id = data.get("id", "")
-    new_id = garden.rename(old_id, data.get("title", ""))
-    if new_id != old_id:
-        # Its suggestions, their undo record, and its version history follow it to the new name.
-        old_s, new_s = suggestions_file("k", old_id), suggestions_file("k", new_id)
-        for suffix in (".json", ".undo.json"):
-            src = old_s.with_name(old_s.stem + suffix)
-            if src.exists() and not old_s.with_name(new_s.stem + suffix).exists():
-                os.replace(src, new_s.with_name(new_s.stem + suffix))
-        versions.move("k", old_id, new_id)
-        changes.mark("k", new_id)
-    # Renaming can rewrite the note's own links to itself: the user keeps typing from this version.
-    text = garden.read(new_id)
-    return jsonify(
-        {
-            "id": new_id,
-            "modified": garden.path(new_id).stat().st_mtime,
-            "body": split_doc(text)[1],
-        }
-    )
-
-
 # ---------------------------------------------------------------------------
-# One document, page, or garden note
+# One document or page
 # ---------------------------------------------------------------------------
 
 
@@ -347,7 +284,12 @@ def load_suggestions(side: str, item_id: str) -> list[dict]:
     path = suggestions_file(side, item_id)
     if not path.exists():
         return []
-    return json.loads(path.read_text()).get("suggestions", [])
+    items = json.loads(path.read_text()).get("suggestions", [])
+    if any(s.get("status") == "pending"
+           and s.get("review_granularity") != "sentence" for s in items):
+        text, _ = read_item(side, "doc", item_id)
+        return split_suggestions(items, split_doc(text)[1])
+    return items
 
 
 def save_suggestions(side: str, item_id: str, items: list[dict]) -> None:
@@ -367,7 +309,7 @@ def norm(text: str) -> str:
 
 
 def said_in(body: str) -> list[dict]:
-    """Which things the user said appear in this document, and when the user said them."""
+    """Which things the writer said appear in this document, and when they were said."""
     doc = norm(body)
     found = []
     for entry in store.transcript():
@@ -379,7 +321,7 @@ def said_in(body: str) -> list[dict]:
 
 
 def split_doc(text: str) -> tuple[str, str]:
-    """(the property block, the body) of a document or garden note."""
+    """(the property block, the body) of a document."""
     match = FRONTMATTER.match(text)
     return (text[: match.end()], text[match.end() :]) if match else ("", text)
 
@@ -402,17 +344,16 @@ def write_item(
     old, _ = read_item(side, kind, item_id)
     if not versions.has_any(side, item_id):
         versions.record(side, item_id, old, "earlier")
-    modified = (
-        garden.write(item_id, text) if side == "k" else store.write(kind, item_id, text)
-    )
+    modified = store.write(kind, item_id, text)
     own_writes[(side, item_id)] = modified
     versions.record(side, item_id, text, who, fresh=fresh)
     return modified
 
 
 def read_item(side: str, kind: str, item_id: str) -> tuple[str, float]:
-    if side == "k":
-        return garden.read(item_id), garden.path(item_id).stat().st_mtime
+    """Canvas is the only side: anything else is refused rather than read from elsewhere."""
+    if side != "canvas":
+        raise StoreError("That document isn't on the Canvas.")
     return store.read(kind, item_id), store.path(kind, item_id).stat().st_mtime
 
 
@@ -459,24 +400,16 @@ def get_doc() -> Response:
                 "modified": modified,
             }
         )
-    if side == "k":
-        body, title, public = split_doc(text)[1], Path(item_id).name, is_public(text)
-    else:
-        body, title, public = (
-            body_of(text).lstrip("\n"),
-            item_title("doc", text, item_id),
-            False,
-        )
+    body, title = body_of(text).lstrip("\n"), item_title("doc", text, item_id)
     pending = [
         s for s in load_suggestions(side, item_id) if s.get("status") == "pending"
     ]
     return jsonify(
         {
-            "kind": "note" if side == "k" else "doc",
+            "kind": "doc",
             "title": title,
             "body": body,
-            "html": render(text, garden=side == "k"),
-            "public": public,
+            "html": render(text),
             "modified": modified,
             "said": said_in(body),
             "source_url": source_url(text),
@@ -504,19 +437,113 @@ def put_doc() -> Response | tuple[Response, int]:
             409,
         )
     front = split_doc(text)[0]
-    if side == "k":
-        return jsonify({"modified": write_item(side, kind, item_id, front + body)})
+    if data.get("tidy"):
+        # Done typing: notes go to the end in reading order (never mid-typing).
+        body = footnotes.tidy(body)
     new = front + "\n" + body.lstrip("\n")
     new = set_title(new, (data.get("title") or "Untitled").strip())
-    return jsonify({"modified": write_item(side, kind, item_id, new)})
+    return jsonify({"modified": write_item(side, kind, item_id, new), "body": body.lstrip("\n")})
 
 
 # ---------------------------------------------------------------------------
-# Suggested edits (posted by the agent, accepted or skipped by them)
+# Notes (footnotes): edited from the card that opens on a note's number
+# ---------------------------------------------------------------------------
+
+
+def shown_body(side: str, text: str) -> str:
+    """The body as the page and the editor get it."""
+    return body_of(text).lstrip("\n")
+
+
+def change_notes(change) -> Response | tuple[Response, int]:
+    """Read the document, let `change(body)` rewrite its body, write it back; answer with the new body.
+    `base` (when sent) guards against writing over a change made meanwhile."""
+    data = request.get_json(force=True)
+    side, kind, item_id = data.get("side"), data.get("kind"), data.get("id", "")
+    text, modified = read_item(side, kind, item_id)
+    base = data.get("base")
+    if base is not None and modified > float(base) + 0.01:
+        return fail("This changed a moment ago. Tap the note again to see the latest.", 409)
+    front, body = split_doc(text)
+    new_body = change(body, data)
+    if isinstance(new_body, tuple):
+        return new_body
+    token = None
+    if data.get("undoable"):
+        token = stash_undo(side, item_id, {"start": 0, "old": body, "new": new_body, "items": load_suggestions(side, item_id)})
+    modified = write_item(side, kind, item_id, front + new_body, "you", fresh=bool(data.get("undoable")))
+    if data.get("undoable"):
+        versions.seal(side, item_id)
+    return jsonify({"modified": modified, "body": shown_body(side, front + new_body), "token": token})
+
+
+@app.route("/api/note", methods=["POST"])
+def save_note() -> Response | tuple[Response, int]:
+    """Give one note new words: {side, kind, id, label, text, base}. Adds the note if it has none."""
+    return change_notes(lambda body, d: footnotes.set_note(body, str(d.get("label", "")), str(d.get("text", ""))))
+
+
+@app.route("/api/note/remove", methods=["POST"])
+def remove_note() -> Response | tuple[Response, int]:
+    """Take a note out (its words and its markers): {side, kind, id, label, base}. Undoable."""
+    return change_notes(lambda body, d: footnotes.remove_note(body, str(d.get("label", ""))))
+
+
+@app.route("/api/note/undo", methods=["POST"])
+def undo_note() -> Response | tuple[Response, int]:
+    """Undo a note change ({side, kind, id, token}): the text goes back if nothing changed it since."""
+    data = request.get_json(force=True)
+    side, kind, item_id = data.get("side"), data.get("kind"), data.get("id", "")
+    saved = take_undo(side, item_id, str(data.get("token", "")))
+    if not saved:
+        return fail("That can't be undone any more.")
+    text, _ = read_item(side, kind, item_id)
+    front, body = split_doc(text)
+    if body != saved["new"]:
+        return fail("The text has changed since, so it can't be undone here. Version history has the earlier text.")
+    write_item(side, kind, item_id, front + saved["old"], "you", fresh=True)
+    versions.seal(side, item_id)
+    return jsonify({"ok": True})
+
+
+@app.route("/api/note/place", methods=["POST"])
+def place_note() -> Response | tuple[Response, int]:
+    """Put a loose note's marker into the text: {side, kind, id, label, at, base} (`at` an index in the body)."""
+
+    def place(body: str, d: dict):
+        at = int(d.get("at", -1))
+        if not 0 <= at <= len(body):
+            return fail("Couldn't find that spot in the text.")
+        return footnotes.place_marker(body, str(d.get("label", "")), at)
+
+    return change_notes(place)
+
+
+# ---------------------------------------------------------------------------
+# Suggested edits (posted by the agent or Thinking, accepted or skipped by the writer)
 # ---------------------------------------------------------------------------
 
 
 suggestions_lock = threading.Lock()
+
+
+def keep_edit_markers(e: dict) -> dict:
+    """A voice edit never drops a note's marker: each option and small fix keeps the markers it covers."""
+    e = dict(e)
+    find = e.get("find", "")
+    if not footnotes.labels_in(find):
+        return e
+    for key in ("options", "rewrites"):
+        if isinstance(e.get(key), list):
+            e[key] = [footnotes.keep_markers(find, o)[0] if isinstance(o, str) and o.strip() else o for o in e[key]]
+    if isinstance(e.get("replace"), str) and e["replace"].strip():
+        e["replace"] = footnotes.keep_markers(find, e["replace"])[0]
+    if isinstance(e.get("small"), list):
+        e["small"] = [
+            {**f, "to": footnotes.keep_markers(f.get("from", ""), f.get("to", ""))[0]} if f.get("to", "").strip() else f
+            for f in e["small"]
+        ]
+    return e
 
 
 def add_edits(side: str, item_id: str, edits: list[dict]) -> None:
@@ -529,6 +556,7 @@ def add_edits(side: str, item_id: str, edits: list[dict]) -> None:
 
         taken = {same(i) for i in items if i.get("status") == "pending"}
         for e in edits:
+            e = keep_edit_markers(e)
             if same(e) in taken:
                 continue
             taken.add(same(e))
@@ -572,7 +600,7 @@ def suggest() -> Response | tuple[Response, int]:
         )
         if not scope:
             return fail("Couldn't find that passage in the document.")
-    title = Path(item_id).name if side == "k" else item_title("doc", text, item_id)
+    title = item_title("doc", text, item_id)
     def done(count: int, error: str | None) -> None:
         hub.publish(
             {
@@ -602,10 +630,15 @@ def suggest() -> Response | tuple[Response, int]:
 
 @app.route("/api/proposals", methods=["POST"])
 def add_proposals() -> Response | tuple[Response, int]:
-    """The writing chat proposes changes for them to accept: {side, kind, id, changes: [{find, replace, why}]}.
+    """The writing chat proposes changes for the writer to accept: {side, kind, id, changes: [{find, replace, why}]}.
     `find` is exact text in the document (empty to add at the end); `replace` is what goes there
     (empty to cut it)."""
-    data = request.get_json(force=True)
+    result = record_proposals(request.get_json(force=True))
+    return jsonify({"added": result["added"], "not_found": result["not_found"]})
+
+
+def record_proposals(data: dict) -> dict:
+    """Place writing suggestions from either conversation in the same review flow."""
     side, kind, item_id = (
         data.get("side", "canvas"),
         data.get("kind", "doc"),
@@ -616,14 +649,21 @@ def add_proposals() -> Response | tuple[Response, int]:
     added, missing = [], []
     with suggestions_lock:
         items = load_suggestions(side, item_id)
-        for c in data.get("changes", []):
+        thinking_request = data.get("thinking_request_id")
+        if thinking_request:
+            previous = [s for s in items if s.get("thinking_request_id") == thinking_request]
+            if previous:
+                return {"added": len(previous), "ids": [s["id"] for s in previous], "not_found": []}
+        for c in merge_note_changes(body, data.get("changes", [])):
             find, replace = c.get("find", ""), c.get("replace", "")
             if find and find not in body:
                 missing.append(find)
                 continue
-            if not find and not replace.strip():
+            if not find and not replace.strip() and not c.get("notes"):
                 continue
+            extra = {k: c[k] for k in ("notes", "note_of") if c.get(k)}
             entry = {
+                **extra,
                 "source": "chat",
                 "kind": "chat",
                 "find": find,
@@ -634,11 +674,217 @@ def add_proposals() -> Response | tuple[Response, int]:
                 "status": "pending",
                 "at": time.time(),
             }
+            if thinking_request:
+                entry.update(
+                    thinking_request_id=thinking_request,
+                    conversation_id=data.get("conversation_id"),
+                    source_message_ids=c.get("source_message_ids", []),
+                )
             items.append(entry)
             added.append(entry["id"])
         save_suggestions(side, item_id, items)
     changes.mark(side, item_id)
-    return jsonify({"added": len(added), "not_found": missing})
+    return {"added": len(added), "ids": added, "not_found": missing}
+
+
+def thinking_entry(side: str, kind: str, item_id: str) -> dict:
+    if side != "canvas" or kind != "doc":
+        raise ThinkingError("Thinking is available on Canvas documents.")
+    try:
+        text, _ = read_item(side, kind, item_id)
+    except StoreError as exc:
+        raise ThinkingError(str(exc)) from exc
+    return {
+        "side": side, "kind": kind, "id": item_id,
+        "title": item_title(kind, text, item_id),
+        "body": split_doc(text)[1],
+        "source": source_url(text),
+    }
+
+
+def thinking_proposals(data: dict) -> dict:
+    try:
+        return record_proposals(data)
+    except StoreError as exc:
+        raise ThinkingError(str(exc)) from exc
+
+
+def thinking_history(side: str, kind: str, item_id: str) -> list[dict]:
+    return history_messages(store.transcript(), side, item_id, store.transcript_file)
+
+
+def thinking_context(entry: dict) -> dict:
+    return {"reply_preferences": talkback.chat_lines(talkback.load_settings(DATA_DIR))}
+
+
+thinking = Thinking(DATA_DIR / "thinking", thinking_entry, thinking_proposals,
+                    read_history=thinking_history, read_context=thinking_context,
+                    suggestions_path=suggestions_file)
+atexit.register(thinking.shutdown)
+
+
+def rendered_thinking(value: dict) -> dict:
+    value = json.loads(json.dumps(value))
+    for message in value["messages"]:
+        if message["role"] == "assistant":
+            message["html"] = render(message["text"])
+    return value
+
+
+def thinking_response(value: dict) -> Response:
+    return jsonify(rendered_thinking(value))
+
+
+utterance_lock = threading.RLock()
+
+
+def submit_thought(side: str, kind: str, item_id: str, text: str, request_id: str,
+                   *, begin: bool = False, context: dict | None = None, how: str = "typed", attachments: list | None = None) -> dict:
+    """Keep the existing raw dictation/voice record, but deliver it only to this piece."""
+    images = thinking.images.resolve(attachments or [])
+    entry = thinking_entry(side, kind, item_id)
+    context = {**(context or {}), "side": "canvas",
+               "view": "doc", "item": {"id": item_id, "kind": kind, "title": entry["title"]},
+               "thinking_request_id": request_id, "attachments": images}
+    if not request_id or len(request_id) > 100 or not all(c.isalnum() or c in "-_" for c in request_id):
+        raise ThinkingError("This message couldn't be identified. Please send it again.")
+    if not isinstance(text, str) or len(text) > 150000 or (not begin and not text.strip() and not images):
+        raise ThinkingError("Send a nonempty message of at most 150,000 characters.")
+    with utterance_lock:
+        if not begin:
+            previous = next((r for r in store.transcript() if r.get("cid") == request_id), None)
+            if previous:
+                if previous["context"].get("attachments", []) != images or previous["text"] != text.strip() or threads.where(previous.get("context") or {})[:1] != [threads.key(side, item_id)]:
+                    raise ThinkingError("This request belongs to a different message.")
+                context, how = previous["context"], previous["how"]
+            else:
+                store.record(text.strip(), context, how, request_id)
+                refresh_threads(context)
+        return thinking.submit(side, kind, item_id, text, request_id, begin=begin, context=context, how=how, attachments=attachments)
+
+
+@app.route("/api/thinking")
+def thinking_conversation() -> Response:
+    """Read the thinking conversation saved with this document."""
+    side, kind, item_id = request.args.get("side", "canvas"), request.args.get("kind", "doc"), request.args.get("id", "")
+    thinking_entry(side, kind, item_id)
+    return thinking_response(thinking.get(side, kind, item_id))
+
+
+@app.route("/api/thinking", methods=["POST"])
+def thinking_send() -> Response:
+    """Send a thought on the existing ChatGPT subscription and save the exchange."""
+    data = request.get_json(force=True)
+    return thinking_response(submit_thought(
+        data.get("side", "canvas"), data.get("kind", "doc"), data.get("id", ""),
+        data.get("text", ""), data.get("request_id", ""), begin=bool(data.get("begin")),
+        context=data.get("context"), attachments=data.get("attachments"),
+    ))
+
+
+@app.route("/api/thinking/images", methods=["POST"])
+def thinking_image_upload() -> Response:
+    """Save an image for a Thinking message, retaining its original and a model-sized copy."""
+    request.max_content_length = MAX_IMAGE_BYTES + 1024 * 1024
+    file = request.files.get("file")
+    if not file or not file.filename:
+        raise ThinkingError("Choose an image to attach.")
+    return jsonify(thinking.images.save(file.filename, file.read(MAX_IMAGE_BYTES + 1)))
+
+
+@app.route("/api/thinking/images/<identity>")
+@app.route("/api/thinking/images/<identity>/preview")
+def thinking_image(identity: str) -> Response:
+    """View the original attachment or its smaller preview."""
+    return send_file(thinking.images.path(identity, preview=request.path.endswith("/preview")).resolve(), conditional=True)
+
+
+@app.route("/api/thinking/cancel", methods=["POST"])
+def thinking_cancel() -> Response:
+    """Stop the current reply while keeping what you said."""
+    data = request.get_json(force=True)
+    return thinking_response(thinking.cancel(
+        data.get("side", "canvas"), data.get("kind", "doc"), data.get("id", ""), data.get("request_id", ""),
+    ))
+
+
+@app.route("/api/thinking/settings", methods=["GET", "PUT"])
+def thinking_settings() -> Response:
+    """Choose a thinking model offered by your existing ChatGPT subscription."""
+    if request.method == "PUT":
+        return jsonify(thinking.set_model(request.get_json(force=True).get("model", "")))
+    return jsonify(thinking.settings())
+
+
+def with_notes(body: str, start: int, old: str, new: str, taken: list[dict], data: dict) -> str:
+    """The body with `new` in place of `old`, every note kept whole.
+
+    A marker the change would lose goes back where it reads best; the writer can choose to let a
+    note go instead (`drop_notes`). A suggested new note (`notes` on the suggestion, or the writer's words
+    for it in `note_text`) gets its words along with its marker."""
+    drop = {str(x) for x in data.get("drop_notes") or []}
+    out = footnotes.apply_change(body, start, old, new, drop)
+    raw = data.get("note_text")
+    edited: dict = raw if isinstance(raw, dict) else {}
+    for s in taken:
+        for label, words in (s.get("notes") or {}).items():
+            words = str(edited.get(label, words))
+            if f"[^{label}]" in footnotes.without_notes(out):
+                out = footnotes.set_note(out, label, words)
+    return out
+
+
+def undo_record(body: str, start: int, old: str, new: str, new_body: str) -> dict:
+    """What undoing a change needs: just the changed words when that's all that changed (so it
+    still works after later edits elsewhere), else the whole body (a note moved or got words)."""
+    if new_body == body[:start] + new + body[start + len(old) :]:
+        return {"start": start, "old": old, "new": new}
+    return {"start": 0, "old": body, "new": new_body}
+
+
+def merge_note_changes(body: str, changes: list[dict]) -> list[dict]:
+    """A suggested note arrives as one change: its marker and its words together.
+
+    The chat may post a marker change and a separate `[^x]: words` addition; those become one
+    change carrying `notes: {x: words}`. Words for a note whose marker is already in the text
+    (one with no words yet) become a change to that note. Markers a rewrite would drop are put back."""
+    words: dict[str, str] = {}
+    rest = []
+    for c in changes:
+        rep = c.get("replace", "")
+        defs = footnotes.scan(rep).notes if not c.get("find") or c.get("find", "").strip() == "" else []
+        if defs and not footnotes.without_notes(rep).strip():
+            for n in defs:
+                words[n.label] = n.text
+            continue
+        rest.append(c)
+    have = footnotes.scan(body)
+    out = []
+    for c in rest:
+        c = dict(c)
+        find, rep = c.get("find", ""), c.get("replace", "")
+        if find:
+            rep, _ = footnotes.keep_markers(find, rep)
+            c["replace"] = rep
+        notes = dict(c.get("notes") or {})
+        for label in footnotes.labels_in(rep):
+            if label in words and label not in footnotes.labels_in(find):
+                notes[label] = words.pop(label)
+        if notes:
+            c["notes"] = notes
+        out.append(c)
+    by_label = have.by_label()
+    for label, text in words.items():
+        note = by_label.get(label)
+        if note and note.text.strip():
+            old_def = body[note.start : note.end].rstrip("\n")
+            out.append({"find": old_def, "replace": footnotes.definition(label, text), "why": "", "note_of": label})
+        elif label in have.numbers():
+            out.append({"find": "", "replace": "", "notes": {label: text}, "note_of": label, "why": ""})
+        else:
+            # Words for a note with no marker anywhere: kept as a loose note the writer can place.
+            out.append({"find": "", "replace": footnotes.definition(label, text), "why": "", "note_of": label})
+    return out
 
 
 @app.route("/api/suggestion", methods=["POST"])
@@ -681,7 +927,7 @@ def decide_suggestion() -> Response | tuple[Response, int]:
         target.pop("chosen", None)
         target.pop("undo", None)
         for other in items:
-            # Ideas set aside when the user picked this one come back too.
+            # Ideas set aside when the writer picked this one come back too.
             if other.get("with") == target["id"]:
                 other["status"] = "pending"
                 other.pop("with", None)
@@ -708,9 +954,9 @@ def decide_suggestion() -> Response | tuple[Response, int]:
         save_suggestions(side, item_id, saved["items"])
         return jsonify({"ok": True})
     if action == "accept_group":
-        # Several suggestions for the same words; the user switched on any of them (`applied`, each a
+        # Several suggestions for the same words; the writer switched on any of them (`applied`, each a
         # {sid, find, rep} piece, in order) and maybe changed the result. `text` replaces the whole
-        # stretch they cover, and that spot is done: what the user took is accepted, the rest set aside.
+        # stretch they cover, and that spot is done: what the writer took is accepted, the rest set aside.
         group = [g for g in items if g["id"] in set(data.get("sids") or [])]
         text, _ = read_item(side, kind, item_id)
         front, body = split_doc(text)
@@ -720,9 +966,10 @@ def decide_suggestion() -> Response | tuple[Response, int]:
         start = min(at for at, _ in spans)
         end = max(at + n for at, n in spans)
         old, new = body[start:end], str(data.get("text", ""))
-        token = stash_undo(side, item_id, {"start": start, "old": old, "new": new, "items": items})
+        new_body = with_notes(body, start, old, new, group, data)
+        token = stash_undo(side, item_id, {**undo_record(body, start, old, new, new_body), "items": items})
         items = json.loads(json.dumps(items))
-        write_item(side, kind, item_id, front + body[:start] + new + body[end:], "you", fresh=True)
+        write_item(side, kind, item_id, front + new_body, "you", fresh=True)
         versions.seal(side, item_id)
         applied = [a for a in data.get("applied") or [] if isinstance(a, dict)]
         used = {piece.get("sid") for piece in applied}
@@ -732,7 +979,7 @@ def decide_suggestion() -> Response | tuple[Response, int]:
                 g["status"] = "accepted" if g["id"] in used else "skipped"
                 g["decided"] = time.time()
             elif g.get("status") == "pending" and g.get("find"):
-                # Still waiting: follow the words the user just changed, so it still points at them.
+                # Still waiting: follow the words the writer just changed, so it still points at them.
                 for piece in applied:
                     f, rep = piece.get("find", ""), piece.get("rep", "")
                     if f and f in g["find"]:
@@ -768,11 +1015,14 @@ def decide_suggestion() -> Response | tuple[Response, int]:
             return fail("That option isn't there.")
         own = data.get("text")
         if isinstance(own, str):
-            # The user changed the suggestion before accepting it: their words go in.
+            # The writer changed the suggestion before accepting it: their words go in.
             options = [*options[:choice], own, *options[choice + 1 :]]
             target["edited"] = own
-        if target["find"] == "":
-            # An addition at the end of the document.
+        if target["find"] == "" and target.get("notes") and not options[choice].strip():
+            # Words for a note already marked in the text: nothing else changes.
+            start, old, new = len(body), "", ""
+        elif target["find"] == "":
+            # An addition at the end of the document (the notes then move back below it).
             start = len(body.rstrip("\n"))
             old = body[start:]
             new = ("\n\n" if start else "") + options[choice].strip("\n") + "\n"
@@ -781,16 +1031,10 @@ def decide_suggestion() -> Response | tuple[Response, int]:
             if start < 0:
                 return fail("That text has changed since the suggestion was made.")
             old, new = target["find"], options[choice]
-        write_item(
-            side,
-            kind,
-            item_id,
-            front + body[:start] + new + body[start + len(old) :],
-            "you",
-            fresh=True,
-        )
+        new_body = with_notes(body, start, old, new, [target], data)
+        write_item(side, kind, item_id, front + new_body, "you", fresh=True)
         versions.seal(side, item_id)
-        target["undo"] = {"start": start, "old": old, "new": new}
+        target["undo"] = undo_record(body, start, old, new, new_body)
     target["status"] = "accepted" if action == "accept" else "skipped"
     if action == "accept":
         target["chosen"] = int(data.get("option") or 0)
@@ -823,10 +1067,8 @@ def get_version() -> Response | tuple[Response, int]:
         return fail("That version isn't there.")
     return jsonify(
         {
-            "html": render(text, garden=side == "k"),
-            "title": item_title("doc", text, item_id)
-            if side != "k"
-            else Path(item_id).name,
+            "html": render(text),
+            "title": item_title("doc", text, item_id),
         }
     )
 
@@ -857,47 +1099,41 @@ def restore_version() -> Response | tuple[Response, int]:
 
 @app.route("/api/trash")
 def trash_list() -> Response:
-    side = request.args.get("side", "canvas")
-    return jsonify({"items": garden.trash() if side == "k" else store.trash()})
+    return jsonify({"items": store.trash()})
 
 
 @app.route("/api/trash", methods=["POST"])
 def trash_item() -> Response:
     data = request.get_json(force=True)
-    if data.get("side") == "k":
-        return jsonify({"name": garden.delete(data["id"])})
     return jsonify({"name": store.delete(data.get("kind", "doc"), data["id"])})
 
 
 @app.route("/api/trash/restore", methods=["POST"])
 def trash_restore() -> Response:
     data = request.get_json(force=True)
-    if data.get("side") == "k":
-        return jsonify({"id": garden.restore(data["name"])})
     return jsonify(store.restore(data["name"]))
 
 
 @app.route("/api/trash/purge", methods=["POST"])
 def trash_purge() -> Response:
     data = request.get_json(force=True)
-    (garden.purge if data.get("side") == "k" else store.purge)(data["name"])
+    store.purge(data["name"])
     return jsonify({"ok": True})
 
 
 @app.route("/api/trash/empty", methods=["POST"])
 def trash_empty() -> Response:
-    data = request.get_json(force=True)
-    (garden.empty_trash if data.get("side") == "k" else store.empty_trash)()
+    store.empty_trash()
     return jsonify({"ok": True})
 
 
 # ---------------------------------------------------------------------------
-# Talking: what the user says goes to the chat with where the user is
+# Talking: what the writer says goes to Thinking with where they are
 # ---------------------------------------------------------------------------
 
 
 def describe(context: dict) -> str:
-    """One header line (or a few) telling the agent where the user is and what the user is pointing at.
+    """One header line (or a few) telling the agent where the writer is and what they point at.
 
     With two documents side by side, the second pane's screen follows, indented under its own line.
     """
@@ -911,25 +1147,18 @@ def describe(context: dict) -> str:
 
 
 def describe_pane(context: dict) -> str:
-    """Where the user is in one pane, and what the user is pointing at there."""
-    side = context.get("side", "canvas")
-    where = "Garden (notes)" if side == "garden" else "Canvas"
+    """Where the writer is in one pane, and what they're pointing at there."""
+    where = "Canvas"
     view = context.get("view", "list")
     item = context.get("item") or {}
     lines = []
     if view in ("doc", "page") and item:
-        if side == "garden":
-            file = garden.root / f"{item.get('id')}.md"
-            lines.append(
-                f'Screen: {where} > garden note "{item.get("title")}" (file: {file})'
-            )
-        else:
-            ext = ".html" if item.get("kind") == "page" else ".md"
-            file = (DATA_DIR / "canvas" / f"{item.get('id')}{ext}").resolve()
-            label = "page" if item.get("kind") == "page" else "document"
-            lines.append(
-                f'Screen: {where} > {label} "{item.get("title")}" (side=canvas kind={item.get("kind")} id={item.get("id")}, file: {file})'
-            )
+        ext = ".html" if item.get("kind") == "page" else ".md"
+        file = (DATA_DIR / "canvas" / f"{item.get('id')}{ext}").resolve()
+        label = "page" if item.get("kind") == "page" else "document"
+        lines.append(
+            f'Screen: {where} > {label} "{item.get("title")}" (side=canvas kind={item.get("kind")} id={item.get("id")}, file: {file})'
+        )
     elif view == "trash":
         lines.append(f"Screen: {where} > Trash")
     else:
@@ -937,8 +1166,6 @@ def describe_pane(context: dict) -> str:
             f"Screen: {where} list"
             + (f' (searching "{context["search"]}")' if context.get("search") else "")
         )
-    if context.get("tab") == "talk":
-        lines[0] += " (the user is looking at this chat; that was the last thing open)"
     ptr = context.get("pointing")
     if ptr:
         if ptr.get("what") == "text":
@@ -961,34 +1188,16 @@ def say() -> Response | tuple[Response, int]:
     if not text:
         return fail("Nothing was heard.")
     how = data.get("how", "spoken")
-    entry = store.record(text, context, how)
-    if how == "spoken":
-        speaking.add(entry)
-    write_screen(context)
-    if context.get("action") == "suggest-edits":
-        header = "[Talk to Write | the user tapped Suggest edits]"
-    else:
-        header = f"[Talk to Write | {how} {entry['at']}]"
-    steer = talkback.chat_lines(talkback.load_settings(DATA_DIR))
-    whole = whole_document(context)
-    past = history_on_switch(context)
-    chat.send(
-        f"{header}\n{describe(context)}"
-        + (f"\n{steer}" if steer else "")
-        + (f"\n{past}" if past else "")
-        + (f"\n{whole}" if whole else "")
-        + f"\n\n{text}"
-    )
-    return jsonify({"ok": True})
-
-
-# ---------------------------------------------------------------------------
-# One running history per piece of writing (see threads.py)
-# ---------------------------------------------------------------------------
+    item = context.get("item") or {}
+    if context.get("view") == "doc" and item.get("id") and item.get("kind", "doc") == "doc":
+        value = submit_thought("canvas", "doc", item["id"], text,
+                               str(data.get("cid") or secrets.token_hex(16)), context=context, how=how)
+        return jsonify({"ok": True, "thinking": rendered_thinking(value)})
+    return fail("Open a document to send a Thinking message.")
 
 
 def known_documents(records: list[dict]) -> tuple[set[str], dict[str, str]]:
-    """Every document there is or that the user has talked about, and their titles."""
+    """Every document there is or that the writer has talked about, and their titles."""
     titles: dict[str, str] = {}
     for r in records:
         for pane in (r.get("context") or {}, (r.get("context") or {}).get("beside") or {}):
@@ -1014,51 +1223,13 @@ def refresh_threads(context: dict) -> list[Path]:
     return [threads.write(DATA_DIR, records, group, titles) for group in groups_for(context, records)]
 
 
-def history_on_switch(context: dict) -> str:
-    """When the user has just come to a document from somewhere else, everything the user has said
-    about it and the documents that belong with it, so the chat picks the piece back up."""
-    records = store.transcript()
-    refresh_threads(context)
-    groups = groups_for(context, records)
-    if not groups:
-        return ""
-    before = [r for r in records[:-1] if threads.where(r.get("context") or {})]
-    if before and set(threads.where(before[-1].get("context") or {})) & set(groups[0]):
-        return ""
-    _, titles = known_documents(records)
-    path = (DATA_DIR / "threads" / f"{threads.slug(groups[0])}.md").resolve()
-    line = f"The user has just come back to this piece from other work. Before replying, read everything the user has said about it, oldest first: {path}"
-    others = groups[0][1:]
-    if others:
-        line += "\nIt belongs with: " + "; ".join(f"{titles.get(k, k)} ({k})" for k in others) + ". Read those too when they bear on what the user asks."
-    return line
-
-
-def record_typed(text: str) -> None:
-    """Something the user typed straight into the chat: kept with where the user was, like what the user says."""
-    screen_file = DATA_DIR / "screen.json"
-    context = json.loads(screen_file.read_text()).get("context", {}) if screen_file.exists() else {}
-    store.record(text, context, "typed")
-    refresh_threads(context)
-
-
 @app.route("/api/related", methods=["POST"])
 def relate() -> Response | tuple[Response, int]:
-    """Link documents so they share one history: {"items": ["canvas/<id>", "k/<note path>", ...]}."""
-    items = [str(i) for i in (request.get_json(force=True) or {}).get("items", []) if str(i).startswith(("canvas/", "k/"))]
+    """Link documents so they share one history: {"items": ["canvas/<id>", "canvas/<id>", ...]}."""
+    items = [str(i) for i in (request.get_json(force=True) or {}).get("items", []) if str(i).startswith("canvas/")]
     if len(items) < 2:
         return fail("Name at least two documents to link.")
     return jsonify({"groups": threads.link(DATA_DIR, items)})
-
-
-def whole_document(context: dict) -> str:
-    """A line asking the chat to read the document the user has open before it replies (the file is
-    on the Screen line), so every suggestion is made with the whole piece in view. The text
-    itself isn't pasted: it would fill their chat. "" when no document is open."""
-    item = context.get("item") or {}
-    if context.get("view") != "doc" or item.get("kind", "doc") not in ("doc", "note") or not item.get("id"):
-        return ""
-    return "Before replying, read the whole document as it is now (the file on the Screen line)."
 
 
 def write_screen(context: dict) -> None:
@@ -1073,33 +1244,6 @@ def write_screen(context: dict) -> None:
 def screen() -> Response:
     write_screen(request.get_json(force=True) or {})
     return jsonify({"ok": True})
-
-
-def own_label(name: str) -> str | None:
-    if not APPS_REGISTRY.exists():
-        return None
-    import tomllib
-
-    for row in tomllib.loads(APPS_REGISTRY.read_text()).get("apps", []):
-        if row.get("name") == name:
-            return row.get("label")
-    return None
-
-
-@app.route("/api/chat")
-def chat_info() -> Response | tuple[Response, int]:
-    try:
-        chat_id = chat.chat_id()
-    except ChatError as err:
-        return fail(f"Your writing chat couldn't start. {err}", 503)
-    return jsonify(
-        {
-            "chat_id": chat_id,
-            "own_label": own_label(OWN_NAME) or OWN_NAME,
-            "chat_label": own_label("chat") or "chat",
-            "local_url": "http://localhost:8010",
-        }
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -1133,7 +1277,7 @@ hub = Hub()
 
 
 class Changes:
-    """Watches the Canvas folder and the garden for changes (mostly the agent's edits)."""
+    """Watches the Canvas folder for changes (mostly the agent's edits)."""
 
     def __init__(self) -> None:
         self.seen: dict[tuple[str, str], float] = {}
@@ -1147,21 +1291,14 @@ class Changes:
             for path in store.canvas.iterdir():
                 if path.suffix in (".md", ".html") and not path.name.startswith("."):
                     snap[("canvas", path.stem)] = path.stat().st_mtime
-        if garden.available():
-            stats = garden.scan()
-            garden.refresh(stats)
-            snap.update({("k", note_id): mtime for note_id, mtime in stats.items()})
         return snap
 
     def record_outside_change(self, side: str, item_id: str) -> None:
-        """Someone other than their editor changed it (usually the agent): keep that as a version."""
+        """Someone other than the writer's editor changed it (usually the agent): keep that as a version."""
         try:
-            if side == "k":
-                text = garden.read(item_id)
-            else:
-                kind = "doc" if store.path("doc", item_id).exists() else "page"
-                text = store.read(kind, item_id)
-        except (StoreError, GardenError, OSError):
+            kind = "doc" if store.path("doc", item_id).exists() else "page"
+            text = store.read(kind, item_id)
+        except (StoreError, OSError):
             return
         versions.record(side, item_id, text, "outside")
 
@@ -1209,13 +1346,15 @@ def events() -> Response:
 
 def start_background() -> None:
     store.ensure()
-    speaking.backfill(store.transcript())
     threading.Thread(target=changes.run, daemon=True, name="changes").start()
-    chat.on_typed(record_typed)
-    chat.on_reply(lambda text: hub.publish({"type": "reply", "text": text}))
 
 
 def main() -> None:
+    def stop_thinking(signum: int, frame: object) -> None:
+        thinking.shutdown()
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, stop_thinking)
     start_background()
     run_simple(
         "127.0.0.1", PORT, app, threaded=True, use_reloader=False, use_debugger=False

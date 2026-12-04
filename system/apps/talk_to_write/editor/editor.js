@@ -1,3 +1,4 @@
+export { createReadingMap } from './reading-map.js';
 // Bear-style markdown editor: the file stays markdown, but it reads like the finished page.
 // Marks (#, **, *, >, -, link addresses) are hidden except on the line you're working on.
 import { EditorState, EditorSelection, StateField, StateEffect } from "@codemirror/state";
@@ -10,10 +11,57 @@ class Bullet extends WidgetType {
   toDOM() { const s = document.createElement("span"); s.className = "md-bullet"; s.textContent = "•"; return s; }
   eq() { return true; }
 }
+// A note's marker reads as its number: the order its marker first appears in the text, worked
+// out here (the file keeps only a label). One with no words yet is outlined. Tapping it opens the note.
 class FootRef extends WidgetType {
-  constructor(n) { super(); this.n = n; }
-  toDOM() { const s = document.createElement("sup"); s.className = "md-footref"; s.textContent = this.n; return s; }
-  eq(o) { return o.n === this.n; }
+  constructor(label, n, missing) { super(); this.label = label; this.n = n; this.missing = missing; }
+  toDOM(view) {
+    const s = document.createElement("sup");
+    s.className = "md-footref" + (this.missing ? " missing" : "");
+    s.textContent = this.n || "?";
+    s.dataset.fn = this.label;
+    s.addEventListener("mousedown", (e) => e.preventDefault());
+    s.addEventListener("click", (e) => { const open = view.dom.ttwOnNote; if (open) { e.preventDefault(); e.stopPropagation(); open(this.label, s); } });
+    return s;
+  }
+  eq(o) { return o.label === this.label && o.n === this.n && o.missing === this.missing; }
+  ignoreEvent(e) { return e.type === "click" || e.type === "mousedown"; }
+}
+
+// Every note in a document: its number (by where its marker first appears; markers inside the
+// notes themselves count after the text's) and whether it has words yet.
+const NOTE_DEF = /^\[\^([^\]\s]+)\]:[ \t]?(.*)$/;
+const NOTE_REF = /\[\^([^\]\s]+)\]/g;
+const noteCache = new WeakMap();
+export function notesOf(text) {
+  const lines = text.split("\n"), inText = [], inNotes = [], words = new Map();
+  let fence = false, inNote = null;
+  for (const line of lines) {
+    if (/^\s*(```|~~~)/.test(line)) { fence = !fence; inNote = null; continue; }
+    if (fence) continue;
+    const d = NOTE_DEF.exec(line);
+    if (d) {
+      inNote = d[1];
+      if (!words.has(d[1])) words.set(d[1], d[2]);
+      for (const m of d[2].matchAll(NOTE_REF)) inNotes.push(m[1]);
+      continue;
+    }
+    if (inNote && (/^( {1,4}|\t)\S/.test(line) || !line.trim())) {
+      if (line.trim()) { words.set(inNote, (words.get(inNote) + " " + line.trim()).trim()); for (const m of line.matchAll(NOTE_REF)) inNotes.push(m[1]); }
+      continue;
+    }
+    inNote = null;
+    for (const m of line.replace(/`+[^`\n]*`+/g, (c) => " ".repeat(c.length)).matchAll(NOTE_REF)) inText.push(m[1]);
+  }
+  const numbers = new Map();
+  for (const label of [...inText, ...inNotes]) if (!numbers.has(label)) numbers.set(label, numbers.size + 1);
+  const missing = new Set([...numbers.keys()].filter((l) => !(words.get(l) || "").trim()));
+  return { numbers, words, missing };
+}
+function notesIn(state) {
+  let found = noteCache.get(state.doc);
+  if (!found) { found = notesOf(state.doc.toString()); noteCache.set(state.doc, found); }
+  return found;
 }
 
 // A fold arrow in the margin of every heading: tap to tuck the section away, tap again to open it.
@@ -213,12 +261,13 @@ function build(view) {
       }
       pos = line.to + 1;
     }
-    // Footnote markers [^3] read as small superscripts; definitions read as notes.
+    // Footnote markers [^why] read as their numbers; the notes at the end read as notes.
     const text = state.doc.sliceString(from, to);
+    const notes = notesIn(state);
     for (const m of text.matchAll(/\[\^([^\]\s]+)\](:?)/g)) {
       const a = from + m.index, b = a + m[0].length;
-      if (m[2]) { ranges.push(Decoration.line({ class: "md-footdef" }).range(state.doc.lineAt(a).from)); continue; }
-      if (!touches(a, b)) ranges.push(Decoration.replace({ widget: new FootRef(m[1]) }).range(a, b));
+      if (m[2] && state.doc.lineAt(a).from === a) { ranges.push(Decoration.line({ class: "md-footdef" }).range(a)); continue; }
+      if (!touches(a, b)) ranges.push(Decoration.replace({ widget: new FootRef(m[1], notes.numbers.get(m[1]), notes.missing.has(m[1])) }).range(a, b));
     }
   }
   return Decoration.set(ranges, true);
@@ -286,21 +335,45 @@ function linkCommand(view, url) {
   view.focus();
 }
 
+// A new note at the cursor: its marker goes in where the writer is, its (empty) words at the end, and
+// the note opens right there for them to write in. The cursor stays in their sentence.
 function footnoteCommand(view) {
   const { state } = view;
   const text = state.doc.toString();
-  const nums = [...text.matchAll(/\[\^(\d+)\]/g)].map((m) => +m[1]);
-  const n = (nums.length ? Math.max(...nums) : 0) + 1;
+  const used = new Set([...text.matchAll(/\[\^([^\]\s]+)\]/g)].map((m) => m[1]));
+  let n = 1; while (used.has(String(n))) n++;
   const pos = state.selection.main.head;
   const tail = text.replace(/\s*$/, "").length;
   const def = `\n\n[^${n}]: `;
+  const mark = `[^${n}]`;
   view.dispatch({
-    changes: [{ from: pos, insert: `[^${n}]` }, { from: tail, to: text.length, insert: def }],
-    selection: { anchor: tail + `[^${n}]`.length + def.length },
-    scrollIntoView: true, userEvent: "input.format",
+    changes: [{ from: pos, insert: mark }, { from: tail, to: text.length, insert: def + "\n" }],
+    selection: { anchor: pos + mark.length },
+    userEvent: "input.format",
   });
-  view.focus();
+  const open = view.dom.ttwOnNote;
+  if (open) requestAnimationFrame(() => open(String(n), view.dom.querySelector(`sup[data-fn="${n}"]`)));
+  else view.focus();
 }
+
+// A marker is one piece: the first backspace (or delete) next to it selects the whole marker,
+// the second takes it out.
+function markerBeside(state, forward) {
+  const r = state.selection.main;
+  if (!r.empty) return null;
+  const line = state.doc.lineAt(r.head);
+  const before = line.text.slice(0, r.head - line.from), after = line.text.slice(r.head - line.from);
+  const m = forward ? /^\[\^[^\]\s]+\](?!:)/.exec(after) : /\[\^[^\]\s]+\]$/.exec(before);
+  if (!m) return null;
+  if (!forward && line.from + m.index === line.from && after.startsWith(":")) return null;  // a note's own label
+  return forward ? { from: r.head, to: r.head + m[0].length } : { from: r.head - m[0].length, to: r.head };
+}
+const selectMarker = (forward) => (view) => {
+  const m = markerBeside(view.state, forward);
+  if (!m) return false;
+  view.dispatch({ selection: { anchor: m.from, head: m.to } });
+  return true;
+};
 
 const theme = EditorView.theme({
   "&": { fontFamily: "var(--serif, Georgia, serif)", fontSize: "17px", color: "var(--ink, #2a2420)", backgroundColor: "transparent" },
@@ -338,7 +411,8 @@ const theme = EditorView.theme({
   ".md-code": { fontFamily: "ui-monospace, Menlo, monospace", fontSize: ".88em", background: "#0000000a", borderRadius: "3px" },
   ".md-quote": { borderLeft: "3px solid #D8C8B0", paddingLeft: "14px !important", color: "#5a4f46" },
   ".md-bullet": { color: "var(--accent, #B4532A)", display: "inline-block", width: ".9em" },
-  ".md-footref": { color: "var(--accent, #B4532A)", fontFamily: "var(--sans, system-ui)", fontSize: "11px", padding: "0 1px" },
+  ".md-footref": { color: "var(--accent, #B4532A)", fontFamily: "var(--sans, system-ui)", fontSize: "11px", padding: "1px 3px", cursor: "pointer", borderRadius: "3px" },
+  ".md-footref.missing": { outline: "1px dashed var(--accent, #B4532A)", outlineOffset: "-1px" },
   ".md-footdef": { fontFamily: "var(--sans, system-ui)", fontSize: "13px", color: "#7a6e64" },
   // markup that's showing because you're on its line: faint, like Bear
   ".cm-formatting, .tok-meta, .tok-processingInstruction": { color: "#b9ab9c" },
@@ -346,7 +420,7 @@ const theme = EditorView.theme({
 
 // Suggestions waiting on the text show in the editor exactly as in reading: the app draws each
 // one (crossed-out words, new words, its tick and cross) and the editor puts that in place of the
-// words it covers. They follow those words as the user types around them.
+// words it covers. They follow those words as the writer types around them.
 class Suggestion extends WidgetType {
   constructor(key, draw) { super(); this.key = key; this.draw = draw; }
   eq(o) { return o.key === this.key; }
@@ -385,7 +459,7 @@ function marksField(draw) {
   });
 }
 
-export function createEditor(parent, doc, { onChange, drawMark } = {}) {
+export function createEditor(parent, doc, { onChange, onUpdate, drawMark, onNote } = {}) {
   let quiet = false;
   const extensions = [
     marksField(drawMark || (() => document.createElement("span"))),
@@ -409,12 +483,15 @@ export function createEditor(parent, doc, { onChange, drawMark } = {}) {
       { key: "Mod-i", run: (v) => (wrapCommand(v, "*", "italic"), true) },
       { key: "Mod-1", run: (v) => (lineCommand(v, "# "), true) },
       { key: "Mod-2", run: (v) => (lineCommand(v, "## "), true) },
+      { key: "Backspace", run: selectMarker(false) },
+      { key: "Delete", run: selectMarker(true) },
       ...historyKeymap, ...defaultKeymap, indentWithTab,
     ]),
     EditorView.contentAttributes.of({ spellcheck: "true", autocorrect: "on", autocapitalize: "sentences" }),
-    EditorView.updateListener.of((u) => { if (u.docChanged && onChange && !quiet) onChange(u.state.doc.toString()); }),
+    EditorView.updateListener.of((u) => { if (onUpdate) onUpdate(u); if (u.docChanged && onChange && !quiet) onChange(u.state.doc.toString()); }),
   ];
   const view = new EditorView({ parent, state: EditorState.create({ doc, extensions }) });
+  view.dom.ttwOnNote = onNote || null;
   return {
     view,
     get value() { return view.state.doc.toString(); },
@@ -422,7 +499,7 @@ export function createEditor(parent, doc, { onChange, drawMark } = {}) {
     // The whole document is read at once, so headings far down are already their size when it shows
     // (read bit by bit, they'd grow a frame later and move the text).
     reset(text) { quiet = true; view.setState(EditorState.create({ doc: text, extensions })); forceParsing(view, text.length, 500); quiet = false; },
-    // New text from outside (a suggestion the user accepted): only the part that changed is replaced,
+    // New text from outside (a suggestion the writer accepted): only the part that changed is replaced,
     // so the cursor, the scroll and the rest of the page stay where they are.
     replaceAll(text) {
       const old = view.state.doc.toString();
@@ -491,5 +568,8 @@ export function createEditor(parent, doc, { onChange, drawMark } = {}) {
     },
     posAtHeight(y) { return view.lineBlockAtHeight(Math.max(0, y)).from; },
     focus() { view.focus(); },
+    // The notes as the page numbers them, and the marker on screen for one (null if scrolled away).
+    notes() { return notesIn(view.state); },
+    noteMarker(label) { return view.dom.querySelector(`sup.md-footref[data-fn="${CSS.escape(label)}"]`); },
   };
 }

@@ -1,10 +1,10 @@
-"""One running history per piece of writing: everything the user has said, spoken or typed, about
-a document and the documents that belong with it (an essay and its narrative map, or essays
-the user has linked), so the writing chat can pick a piece back up after the user has been elsewhere.
+"""One running history per piece of writing: everything the writer has said, spoken or typed,
+about a document and the documents that belong with it (an essay and its outline, or essays
+the writer has linked), so the writing chat can pick a piece back up later.
 
-Documents belong together when one's id extends another's (``the-quiet-hour`` and
-``the-quiet-hour-narrative-map``) or when they are linked in ``related.json``
-(``[["canvas/a", "k/Attention is a form of care"], ...]``). Each group's history is written,
+Documents belong together when one's id extends another's (``learning-to-sail`` and
+``learning-to-sail-outline``) or when they are linked in ``related.json``
+(``[["canvas/a", "canvas/b"], ...]``). Each group's history is written,
 readable, to ``threads/<first document's id>.md``; the records themselves stay in
 ``transcript.jsonl``.
 """
@@ -17,7 +17,9 @@ MAX_HISTORY = 120_000  # characters of history handed to the chat at once (about
 
 
 def key(side: str, item_id: str) -> str:
-    return f"{'k' if side in ('k', 'garden') else 'canvas'}/{item_id}"
+    """Canvas is the only side; ``side`` stays in the signature for the callers' records."""
+    del side
+    return f"canvas/{item_id}"
 
 
 def where(context: dict) -> list[str]:
@@ -79,7 +81,7 @@ def group_of(data_dir: Path, start: str, known: set[str]) -> list[str]:
 
 
 def history(records: list[dict], group: list[str], titles: dict[str, str], limit: int = MAX_HISTORY) -> str:
-    """What the user said about these documents, oldest first, as readable text."""
+    """What the writer said about these documents, oldest first, as readable text."""
     members = set(group)
     parts = []
     for r in sorted(records, key=lambda r: r.get("at", "")):
@@ -115,5 +117,5 @@ def write(data_dir: Path, records: list[dict], group: list[str], titles: dict[st
     path = folder / f"{slug(group)}.md"
     docs = "\n".join(f"- {titles.get(k, k)} ({k})" for k in group)
     full = history(records, group, titles, limit=0) if records else ""
-    path.write_text(f"# What the user has said about: {titles.get(group[0], group[0])}\n\nDocuments in this group:\n{docs}\n\n{full}\n")
+    path.write_text(f"# What the writer has said about: {titles.get(group[0], group[0])}\n\nDocuments in this group:\n{docs}\n\n{full}\n")
     return path

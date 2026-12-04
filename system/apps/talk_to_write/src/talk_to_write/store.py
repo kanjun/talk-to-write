@@ -6,7 +6,7 @@ Layout, all under the app's data directory:
 - ``canvas/<id>.html`` a page the agent made (a dashboard, a chart...); its title is its <title>
 - ``trash/``           deleted Canvas items, with ``trash/index.json`` saying when and from where
 - ``media/``           images and videos added to documents, served at ``/media/<name>``
-- ``transcript.jsonl`` every message spoken or typed to the app, with where the user was
+- ``transcript.jsonl`` every message spoken or typed to the app, with where the writer was
 - ``suggestions/``     voice-edit suggestions waiting for Accept or Skip, one file per document
 
 The agent edits these files directly (see the talk-to-write skill); this module
@@ -260,9 +260,9 @@ class Store:
         (self.media / name).write_bytes(data)
         return name
 
-    # -- what the user said ---------------------------------------------------------
+    # -- what the writer said ------------------------------------------------------
 
-    def record(self, text: str, context: dict, how: str) -> dict:
+    def record(self, text: str, context: dict, how: str, cid: str = "") -> dict:
         self.ensure()
         entry = {
             "id": secrets.token_hex(6),
@@ -271,6 +271,8 @@ class Store:
             "text": text,
             "context": context,
         }
+        if cid:
+            entry["cid"] = cid  # the page's own id for it, so a resend is recognised
         with self._lock, self.transcript_file.open("a") as handle:
             handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
         return entry

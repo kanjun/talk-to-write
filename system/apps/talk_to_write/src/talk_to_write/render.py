@@ -5,32 +5,31 @@ Plain markdown plus a few conventions a writer needs:
 - an image or video on its own line, followed straight away by a line in
   italics, is a figure with that line as its caption::
 
-      ![Morning walk route](/media/route.png)
-      *The loop I walk before anyone is awake.*
+      ![Learning versus research](/media/diagram.png)
+      *Learning is understanding what someone else already understands.*
 
 - a "picture" whose address is a video file (.mp4, .mov, .webm, .m4v) is a
   playable video; a YouTube or Vimeo link is embedded;
-- footnotes: ``text[^1]`` and ``[^1]: the note`` at the end;
-- garden notes also get Obsidian's ``[[links]]``, ``![[embeds]]``, ``> [!claude]``
-  boxes, and words in single [brackets] (words added to a quote of theirs) marked.
+- footnotes: ``text[^why]`` and ``[^why]: the note`` at the end, numbered by where each
+  marker first appears (see footnotes.py); a marker with no words yet and a note with no
+  marker both stay visible;
+- a ``> [!kind] Title`` blockquote is a titled callout box.
 """
 
 import html
 import re
-from urllib.parse import quote
 
 import markdown
 
+from talk_to_write import footnotes
+from talk_to_write.list_rendering import ListsAfterParagraphs
+
 FRONTMATTER = re.compile(r"\A---\n(.*?)\n---\n?", re.S)
 IMAGE_LINE = re.compile(r"^!\[([^\]]*)\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)\s*$")
-EMBED_LINE = re.compile(r"^!\[\[([^\]|]+)(?:\|([^\]]*))?\]\]\s*$")
 CAPTION_LINE = re.compile(r"^(?:\*([^*].*?)\*|_([^_].*?)_)\s*$")
 VIDEO_EXT = re.compile(r"\.(mp4|mov|webm|m4v)(\?.*)?$", re.I)
 YOUTUBE = re.compile(r"(?:youtube\.com/watch\?v=|youtu\.be/)([\w-]{6,})")
 VIMEO = re.compile(r"vimeo\.com/(\d+)")
-WIKILINK = re.compile(r"\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|([^\]]*))?\]\]")
-# Words in single [brackets] that aren't a link or a footnote: words added to a quote of their writing.
-INSERTED = re.compile(r"(?<![\[\\!])\[([^\[\]\n^][^\[\]\n]*)\](?![(\[\]:])")
 CALLOUT = re.compile(
     r"<blockquote>\s*<p>\[!(\w+)\][ \t]*([^\n<]*)(?:\n|<br />\n?)?", re.S
 )
@@ -66,7 +65,7 @@ def media_html(src: str, alt: str) -> str:
     return f'<img src="{src_attr}" alt="{html.escape(alt, quote=True)}" loading="lazy">'
 
 
-def figures(md: str, garden: bool) -> str:
+def figures(md: str) -> str:
     """Turn a picture/video line (and the italic line under it) into a <figure>."""
     lines = md.split("\n")
     out: list[str] = []
@@ -80,10 +79,6 @@ def figures(md: str, garden: bool) -> str:
         if not in_fence:
             if found := IMAGE_LINE.match(line.strip()):
                 media = (found.group(2), found.group(1))
-            elif garden and (found := EMBED_LINE.match(line.strip())):
-                name = found.group(1).strip()
-                if not name.lower().endswith(".md") and "." in name:
-                    media = ("/garden-file/" + quote(name), found.group(2) or "")
         if media is None:
             out.append(line)
             i += 1
@@ -100,28 +95,76 @@ def figures(md: str, garden: bool) -> str:
     return "\n".join(out)
 
 
-def garden_marks(md: str) -> str:
-    def link(found: re.Match) -> str:
-        target, alias = found.group(1).strip(), found.group(2)
-        label = html.escape(alias or target)
-        return f'<a class="wikilink" data-note="{html.escape(target, quote=True)}" href="#">{label}</a>'
+def note_markers(md: str) -> tuple[str, list[tuple[str, str, bool]], list[tuple[str, str]]]:
+    """Take the notes out of `md` and put a numbered marker in place of each [^label].
 
-    md = WIKILINK.sub(link, md)
-    return INSERTED.sub(
-        lambda f: f'<span class="added">[{html.escape(f.group(1))}]</span>', md
-    )
+    Returns the text, the numbered notes ([(label, words, missing)] in reading order) and the
+    loose ones ([(label, words)]: no marker in the text)."""
+    found = footnotes.scan(md)
+    if not found.refs and not found.notes:
+        return md, [], []
+    numbers, words = found.numbers(), found.by_label()
+    missing = set(found.missing())
+    in_text = [r for r in found.refs if not any(n.start <= r.start < n.end for n in found.notes)]
+    body = md
+    for r in sorted(in_text, key=lambda r: r.start, reverse=True):
+        cls = "fn missing" if r.label in missing else "fn"
+        sup = f'<sup class="{cls}" data-fn="{html.escape(r.label, quote=True)}">{numbers[r.label]}</sup>'
+        body = body[: r.start] + sup + body[r.end :]
+    # Positions shift once markers are swapped in, so take the notes out by scanning again.
+    body = footnotes.without_notes(body)
+    numbered = [(lab, words[lab].text if lab in words else "", lab in missing) for lab in numbers]
+    loose = [(n.label, n.text) for n in found.loose()]
+    return body, numbered, loose
 
 
-def render(text: str, garden: bool = False) -> str:
+def note_words(text: str) -> str:
+    """A note's words as html; markers inside it point at other notes by number."""
+    return markdown.markdown(text, extensions=["tables", "sane_lists", ListsAfterParagraphs()])
+
+
+def notes_html(numbered: list, loose: list, numbers: dict[str, int]) -> str:
+    if not numbered and not loose:
+        return ""
+
+    def words(text: str) -> str:
+        out = note_words(text)
+        return re.sub(
+            r"\[\^([^\]\s]+)\]",
+            lambda m: f'<sup class="fn" data-fn="{html.escape(m.group(1), quote=True)}">{numbers.get(m.group(1), "")}</sup>',
+            out,
+        )
+
+    parts = ['<section class="footnote notes">']
+    if numbered:
+        parts.append('<ol class="note-list">')
+        for lab, text, missing in numbered:
+            key = html.escape(lab, quote=True)
+            parts.append(
+                f'<li class="note{" missing" if missing else ""}" data-fn="{key}">'
+                f'<span class="note-num">{numbers[lab]}</span><div class="note-text">{words(text) if text.strip() else ""}</div></li>'
+            )
+        parts.append("</ol>")
+    if loose:
+        parts.append('<div class="notes-loose"><div class="notes-loose-head">Notes not in the text</div><ol class="note-list">')
+        for lab, text in loose:
+            key = html.escape(lab, quote=True)
+            parts.append(
+                f'<li class="note loose" data-fn="{key}"><span class="note-num"></span>'
+                f'<div class="note-text">{words(text)}</div>'
+                '<div class="note-acts"><button class="btn" data-note-place>Put it in the text</button>'
+                '<button class="btn" data-note-trash>Move to Trash</button></div></li>'
+            )
+        parts.append("</ol></div>")
+    parts.append("</section>")
+    return "\n".join(parts)
+
+
+def render(text: str) -> str:
     md = strip_frontmatter(text)
-    md = figures(md, garden)
-    if garden:
-        md = garden_marks(md)
-    out = markdown.markdown(
-        md,
-        extensions=["footnotes", "tables", "fenced_code", "sane_lists"],
-        extension_configs={"footnotes": {"BACKLINK_TEXT": "&#8593;"}},
-    )
+    md, numbered, loose = note_markers(md)
+    md = figures(md)
+    out = markdown.markdown(md, extensions=["tables", "fenced_code", "sane_lists", ListsAfterParagraphs()])
 
     def callout(found: re.Match) -> str:
         kind, label = found.group(1).lower(), found.group(2).strip()
@@ -130,4 +173,5 @@ def render(text: str, garden: bool = False) -> str:
         )
         return f'<blockquote class="callout callout-{kind}"><div class="callout-title">{heading}</div><p>'
 
-    return CALLOUT.sub(callout, out)
+    numbers = {lab: i + 1 for i, (lab, _, _) in enumerate(numbered)}
+    return CALLOUT.sub(callout, out) + notes_html(numbered, loose, numbers)
