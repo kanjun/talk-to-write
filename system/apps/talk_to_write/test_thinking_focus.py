@@ -1,6 +1,6 @@
 import json
 import threading
-from talk_to_write.codex_completion import CodexCompletion
+from talk_to_write.claude_completion import ClaudeCompletion
 
 from talk_to_write.essay_intentions import EssayIntentions
 from talk_to_write.thinking_focus import recent_messages
@@ -27,7 +27,7 @@ def test_large_old_draft_proposals_are_excluded():
 
 
 def test_memory_is_incremental_and_essay_scoped(tmp_path):
-    class Completion(CodexCompletion):
+    class Completion(ClaudeCompletion):
         def __init__(self):
             self.cancelled=threading.Event()
             self.inputs=[]

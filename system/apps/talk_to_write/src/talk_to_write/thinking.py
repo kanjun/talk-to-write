@@ -8,13 +8,8 @@ import uuid
 from collections.abc import Callable
 from pathlib import Path
 
-from talk_to_write.codex_completion import (
-    CodexCompletion,
-    ThinkingAnswer,
-    ThinkingError,
-    offered_models,
-    subscription_account,
-)
+from talk_to_write.codex_completion import ThinkingAnswer, ThinkingError
+from talk_to_write.thinking_providers import Completion, Provider, connected_providers
 
 from talk_to_write.thinking_images import ThinkingImages
 from talk_to_write.thinking_focus import recent_messages
@@ -59,31 +54,46 @@ class Thinking:
         self.read_context = read_context
         self.suggestions_path = suggestions_path
         self._lock = threading.RLock()
-        self._active: dict[str, CodexCompletion] = {}
-        self._models: list[dict] = []
-        self._account: tuple[str, Path] | None = None
+        self._active: dict[str, Completion] = {}
+        self._providers: dict[str, Provider] = {}
 
     def settings(self) -> dict:
+        """The chosen model and every model the connected accounts offer.
+
+        Read fresh each time, so connecting or switching an account in Studio
+        takes effect on the next message without restarting the app.
+        """
+        providers = connected_providers()
+        labelled = len(providers) > 1
+        models, by_model = [], {}
+        for provider in providers:
+            for m in provider.models:
+                if m["id"] in by_model:
+                    continue
+                by_model[m["id"]] = provider
+                label = m["label"]
+                if labelled and not label.startswith(provider.name):
+                    label = f"{label} ({provider.name})"
+                models.append({"id": m["id"], "label": label, "provider": provider.key})
         with self._lock:
-            if self._account is None or not self._models:
-                account = subscription_account()
-                models = offered_models(account[0])
-                self._account, self._models = account, models
+            self._providers = by_model
             path = self.root / "settings.json"
             saved = json.loads(path.read_text()) if path.exists() else {}
-            available = {m["id"] for m in self._models}
             model = saved.get("model")
-            if model not in available:
-                model = "gpt-6.2-astra" if "gpt-6.2-astra" in available else self._models[0]["id"]
-            return {"model": model, "effort": "high", "models": self._models, "connection": "ChatGPT subscription"}
+            if model not in by_model:
+                model = providers[0].default_model
+            provider = by_model[model]
+            return {"model": model, "effort": "high", "models": models,
+                    "connection": provider.name + " subscription"}
 
     def set_model(self, model: str) -> dict:
+        settings = self.settings()
         with self._lock:
-            settings = self.settings()
-            if model not in {m["id"] for m in settings["models"]}:
-                raise ThinkingError("That model isn't offered by your ChatGPT subscription.")
+            if model not in self._providers:
+                raise ThinkingError("That model isn't offered by your connected accounts.")
             save_json(self.root / "settings.json", {"model": model})
-            return {**settings, "model": model}
+            return {**settings, "model": model,
+                    "connection": self._providers[model].name + " subscription"}
 
     def _identity(self, side: str, item_id: str) -> str:
         path = self.root / "entries.json"
@@ -151,7 +161,10 @@ class Thinking:
                 return value
             if value["status"] == "running":
                 raise ThinkingError("A reply is already being written for this piece.")
-            completion = CodexCompletion()
+            provider = self._providers.get(settings["model"])
+            if provider is None:
+                raise ThinkingError("That model isn't offered by your connected accounts.")
+            completion = provider.completion()
             identity = value["id"]
             if not previous:
                 value["messages"].append({
@@ -183,23 +196,21 @@ class Thinking:
             run_dir = self.root / "runs" / identity / attempt
             worker = threading.Thread(
                 target=self._run,
-                args=(identity, request_id, completion, prompt, entry, settings["model"], run_dir, image_paths),
+                args=(identity, request_id, completion, prompt, entry, settings["model"], run_dir, image_paths,
+                      provider.account_dir),
                 name="thinking-" + identity[:8], daemon=True,
             )
             worker.start()
-            if self._account is not None:
-                self.intentions.schedule(identity, self._account[1], settings['model'])
+            self.intentions.schedule(identity, provider.account_dir, settings['model'], provider.completion)
             return value
 
     def _run(
-        self, identity: str, request_id: str, completion: CodexCompletion,
-        prompt: str, entry: dict, model: str, run_dir: Path, images: list[Path],
+        self, identity: str, request_id: str, completion: Completion,
+        prompt: str, entry: dict, model: str, run_dir: Path, images: list[Path], account_dir: Path,
     ) -> None:
         try:
-            if self._account is None:
-                raise ThinkingError("The ChatGPT connection isn't available.")
             path = self.suggestions_path(entry["side"], entry["id"]) if self.suggestions_path else None
-            answer = completion.complete(prompt, account_dir=self._account[1], model=model,
+            answer = completion.complete(prompt, account_dir=account_dir, model=model,
                                          run_dir=run_dir, images=images, suggestions_path=path)
             self._finish(identity, request_id, answer, entry, model, run_dir)
         except (ThinkingError, OSError, ValueError) as exc:

@@ -13,7 +13,7 @@ pages (HTML you make). Every document has two views:
   skips proposed changes (each proposal can be toggled between the original and the
   proposed wording before deciding).
 - **Thinking**: one saved conversation per document, run by the app itself on the
-  writer's ChatGPT sign-in. You are not that conversation; you are an agent the writer
+  writer's connected ChatGPT or Claude account. You are not that conversation; you are an agent the writer
   asked for help from a chat. Don't try to reply inside it.
 
 The writer's own words and choices always stay theirs. You propose; they decide.
