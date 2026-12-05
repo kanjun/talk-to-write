@@ -16,6 +16,10 @@ from talk_to_write.thinking_focus import recent_messages
 from talk_to_write.essay_intentions import EssayIntentions
 
 
+# How long a read of the connected accounts is reused before asking Studio again.
+ACCOUNTS_TTL = 30.0
+
+
 def save_json(path: Path, value: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
@@ -55,15 +59,33 @@ class Thinking:
         self.suggestions_path = suggestions_path
         self._lock = threading.RLock()
         self._active: dict[str, Completion] = {}
-        self._providers: dict[str, Provider] = {}
+        self._accounts: tuple[float, list[Provider], dict[str, str]] | None = None
 
-    def settings(self) -> dict:
-        """The chosen model and every model the connected accounts offer.
+    def _connected(self) -> tuple[list[Provider], dict[str, str]]:
+        """Connected accounts, re-read at most every ACCOUNTS_TTL seconds.
 
-        Read fresh each time, so connecting or switching an account in Studio
-        takes effect on the next message without restarting the app.
+        Connecting or switching an account in Studio takes effect within that
+        window without restarting the app. If the account settings don't answer,
+        the last good answer keeps Thinking working.
         """
-        providers = connected_providers()
+        now = time.monotonic()
+        with self._lock:
+            cached = self._accounts
+        if cached is not None and now - cached[0] < ACCOUNTS_TTL:
+            return cached[1], cached[2]
+        try:
+            providers, problems = connected_providers()
+        except ThinkingError:
+            if cached is None:
+                raise
+            return cached[1], cached[2]
+        with self._lock:
+            self._accounts = (now, providers, problems)
+        return providers, problems
+
+    def _resolve(self) -> tuple[dict, Provider, dict[str, Provider]]:
+        """The settings to show, the account the chosen model runs on, and every model's account."""
+        providers, problems = self._connected()
         labelled = len(providers) > 1
         models, by_model = [], {}
         for provider in providers:
@@ -75,25 +97,31 @@ class Thinking:
                 if labelled and not label.startswith(provider.name):
                     label = f"{label} ({provider.name})"
                 models.append({"id": m["id"], "label": label, "provider": provider.key})
+        path = self.root / "settings.json"
         with self._lock:
-            self._providers = by_model
-            path = self.root / "settings.json"
             saved = json.loads(path.read_text()) if path.exists() else {}
-            model = saved.get("model")
-            if model not in by_model:
-                model = providers[0].default_model
-            provider = by_model[model]
-            return {"model": model, "effort": "high", "models": models,
+        model = saved.get("model")
+        if model not in by_model:
+            # Settings saved before Claude was supported have no provider; they were all ChatGPT.
+            if model and saved.get("provider", "chatgpt") in problems:
+                raise ThinkingError(problems[saved.get("provider", "chatgpt")])
+            model = providers[0].default_model
+        provider = by_model[model]
+        settings = {"model": model, "effort": "high", "models": models,
                     "connection": provider.name + " subscription"}
+        return settings, provider, by_model
+
+    def settings(self) -> dict:
+        return self._resolve()[0]
 
     def set_model(self, model: str) -> dict:
-        settings = self.settings()
+        settings, _, by_model = self._resolve()
+        provider = by_model.get(model)
+        if provider is None:
+            raise ThinkingError("That model isn't offered by your connected accounts.")
         with self._lock:
-            if model not in self._providers:
-                raise ThinkingError("That model isn't offered by your connected accounts.")
-            save_json(self.root / "settings.json", {"model": model})
-            return {**settings, "model": model,
-                    "connection": self._providers[model].name + " subscription"}
+            save_json(self.root / "settings.json", {"model": model, "provider": provider.key})
+        return {**settings, "model": model, "connection": provider.name + " subscription"}
 
     def _identity(self, side: str, item_id: str) -> str:
         path = self.root / "entries.json"
@@ -144,7 +172,7 @@ class Thinking:
         images = self.images.resolve(attachments or [])
         if not begin and not text.strip() and not images:
             raise ThinkingError("Write a message before sending.")
-        settings = self.settings()
+        settings, provider, _ = self._resolve()
         entry = self.read_entry(side, kind, item_id)
         background = self.read_context(entry) if self.read_context else {}
         with self._lock:
@@ -161,9 +189,6 @@ class Thinking:
                 return value
             if value["status"] == "running":
                 raise ThinkingError("A reply is already being written for this piece.")
-            provider = self._providers.get(settings["model"])
-            if provider is None:
-                raise ThinkingError("That model isn't offered by your connected accounts.")
             completion = provider.completion()
             identity = value["id"]
             if not previous:

@@ -26,13 +26,13 @@ def accounts(monkeypatch, tmp_path):
     return index
 
 
-def keys(providers) -> list[str]:
-    return [p.key for p in providers]
+def keys(result) -> list[str]:
+    return [p.key for p in result[0]]
 
 
 def test_claude_only(accounts, tmp_path):
     accounts.update(accounts=[CLAUDE, GOOGLE], default="cla1")
-    (provider,) = thinking_providers.connected_providers()
+    (provider,), _ = thinking_providers.connected_providers()
     assert provider.key == "claude"
     assert provider.completion is ClaudeCompletion
     assert provider.default_model == "opus"
@@ -41,7 +41,7 @@ def test_claude_only(accounts, tmp_path):
 
 def test_chatgpt_only_keeps_the_original_default(accounts):
     accounts.update(accounts=[CHATGPT], default="gpt1")
-    (provider,) = thinking_providers.connected_providers()
+    (provider,), _ = thinking_providers.connected_providers()
     assert provider.completion is CodexCompletion
     assert provider.default_model == "gpt-6.2-astra"
 
@@ -66,7 +66,14 @@ def test_chatgpt_first_when_nothing_prefers_either(accounts):
 def test_missing_sign_in_falls_back_to_the_other_account(accounts, tmp_path):
     (tmp_path / ".minds" / "accounts" / "gpt1").rmdir()
     accounts.update(accounts=[CHATGPT, CLAUDE], default="gpt1")
-    assert keys(thinking_providers.connected_providers()) == ["claude"]
+    providers, problems = thinking_providers.connected_providers()
+    assert keys((providers, problems)) == ["claude"]
+    assert "ChatGPT sign-in" in problems["chatgpt"]
+
+
+def test_claude_api_key_accounts_are_not_used(accounts):
+    accounts.update(accounts=[{**CLAUDE, "reauth_method": "api_key"}, CHATGPT], default="cla1")
+    assert keys(thinking_providers.connected_providers()) == ["chatgpt"]
 
 
 def test_nothing_connected_says_what_to_do(accounts):

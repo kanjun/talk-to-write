@@ -3,15 +3,18 @@
 Same contract as ``codex_completion.CodexCompletion`` so the rest of the app is
 unchanged: one ``claude -p`` subprocess per reply, cancellable, bounded in time,
 with the thinking prompt replacing the built-in instructions. It runs in an empty
-directory with no settings sources, no project guidance, and no built-in tools
-except Read (only when images are attached, confined to that directory). Its one
-other tool is the essay-scoped, read-only suggestion lookup. Claude owns
-authentication: this module only points the child at the account folder.
+directory with no settings sources, no project guidance, and no built-in tools at
+all: attached images travel inside the message itself, so the model never needs
+to open a file. Its one tool is the essay-scoped, read-only suggestion lookup.
+Claude owns authentication: this module only points the child at the account
+folder, and strips anything from the environment that could swap the
+subscription for a key, another endpoint, or a parent session.
 """
 
 import json
 import os
-import shutil
+import base64
+import mimetypes
 import signal
 import subprocess
 import sys
@@ -73,59 +76,26 @@ class ClaudeCompletion:
         suggestions_path: Path | None = None,
     ) -> str:
         run_dir.mkdir(parents=True, exist_ok=True)
-        package = Path(__file__).parent
-        env = {
-            key: value for key, value in os.environ.items()
-            if key not in {"MAIN_CLAUDE_SESSION_ID", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"}
-            and not key.startswith("MNGR_")
-        }
-        env["CLAUDE_CONFIG_DIR"] = str(account_dir)
-        argv = [
-            "claude", "-p", "--output-format", "json", "--no-session-persistence",
-            "--model", model, "--effort", "high",
-            "--setting-sources", "", "--strict-mcp-config",
-            "--system-prompt", instructions.read_text(),
-            "--json-schema", json.dumps(schema),
-        ]
-        allowed: list[str] = []
-        if suggestions_path is not None:
-            # own-process: server -- Claude communicates with this essay-scoped MCP server over stdio; an import cannot serve that protocol.
-            argv += ["--mcp-config", json.dumps({"mcpServers": {"essay_suggestions": {
-                "command": sys.executable,
-                "args": [str((package / "suggestion_lookup.py").resolve()), str(suggestions_path.resolve())],
-            }}})]
-            allowed.append("mcp__essay_suggestions__lookup_suggestions")
-        image_note = ""
-        if images:
-            argv += ["--tools", "Read"]
-            allowed.append("Read")
-            names = [f"image-{n}{image.suffix}" for n, image in enumerate(images, 1)]
-            image_note = "\n\nAttached images, by image_number (open each with the Read tool before replying):\n" + "\n".join(
-                f"{n}: ./{name}" for n, name in enumerate(names, 1))
-        else:
-            argv += ["--tools", ""]
-        if allowed:
-            argv += ["--allowedTools", ",".join(allowed)]
-        full_prompt = prompt + image_note
+        argv = build_argv(model=model, instructions=instructions.read_text(), schema=schema,
+                          suggestions_path=suggestions_path)
+        message = build_message(prompt, images or [])
         (run_dir / "settings.json").write_text(json.dumps({"model": model, "effort": "high", "harness": "claude"}))
-        (run_dir / "input.json").write_text(full_prompt)
+        (run_dir / "input.json").write_text(prompt)
         (run_dir / "instructions.md").write_text(instructions.read_text())
         (run_dir / "response-schema.json").write_text(json.dumps(schema))
-        output = run_dir / "result.json"
+        output = run_dir / "events.jsonl"
         with tempfile.TemporaryDirectory(prefix="ttw-thinking-") as cwd:
-            for n, image in enumerate(images or [], 1):
-                shutil.copyfile(image, Path(cwd) / f"image-{n}{image.suffix}")
             with output.open("w") as out, (run_dir / "stderr.log").open("w") as err:
                 with self._lock:
                     if self.cancelled.is_set():
                         raise ThinkingError("Thinking was stopped. Your message is saved.")
                     self._process = subprocess.Popen(
-                        argv, cwd=cwd, env=env, stdin=subprocess.PIPE,
+                        argv, cwd=cwd, env=child_env(account_dir), stdin=subprocess.PIPE,
                         stdout=out, stderr=err, text=True, start_new_session=True,
                     )
                     process = self._process
                 try:
-                    process.communicate(input=full_prompt, timeout=300)
+                    process.communicate(input=json.dumps(message) + "\n", timeout=300)
                 except subprocess.TimeoutExpired as exc:
                     try:
                         os.killpg(process.pid, signal.SIGKILL)
@@ -138,15 +108,71 @@ class ClaudeCompletion:
                         self._process = None
         if self.cancelled.is_set():
             raise ThinkingError("Thinking was stopped. Your message is saved.")
-        try:
-            result = json.loads(output.read_text())
-        except (OSError, ValueError):
-            result = {}
-        if process.returncode != 0 or result.get("is_error") or result.get("structured_output") is None:
-            detail = (run_dir / "stderr.log").read_text() + str(result.get("result", ""))
-            if "prompt is too long" in detail.lower() or "context" in detail.lower() and "limit" in detail.lower():
+        result = final_result(output)
+        if process.returncode != 0 or result.get("is_error") or result.get("subtype") != "success":
+            failure = (run_dir / "stderr.log").read_text() + " " + str(result.get("result", ""))
+            if "prompt is too long" in failure.lower():
                 raise ThinkingError("This conversation's context is too large for the model. Your message is saved; the attached context needs to be reduced.")
             raise ThinkingError("Claude couldn't finish this reply. Your message is saved; try again or check your Studio sign-in.")
+        if result.get("structured_output") is None:
+            raise ThinkingError("The reply wasn't complete. Your message is saved; please retry.")
         answer = json.dumps(result["structured_output"])
         (run_dir / "answer.json").write_text(answer)
         return answer
+
+
+# Anything here could replace the subscription with a key, another endpoint or
+# provider, or make the child look like part of a parent Claude Code session.
+_STRIPPED_PREFIXES = ("ANTHROPIC_", "CLAUDE_CODE_", "CLAUDECODE", "MNGR_", "AWS_BEARER_TOKEN_BEDROCK")
+_STRIPPED = {"MAIN_CLAUDE_SESSION_ID", "CLAUDE_CONFIG_DIR"}
+
+
+def child_env(account_dir: Path) -> dict[str, str]:
+    env = {key: value for key, value in os.environ.items()
+           if key not in _STRIPPED and not key.startswith(_STRIPPED_PREFIXES)}
+    env["CLAUDE_CONFIG_DIR"] = str(account_dir)
+    return env
+
+
+def build_argv(*, model: str, instructions: str, schema: dict, suggestions_path: Path | None) -> list[str]:
+    """One isolated, tool-less ``claude -p`` run reading a single message from stdin."""
+    argv = [
+        "claude", "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+        "--no-session-persistence", "--model", model, "--effort", "high",
+        "--setting-sources", "", "--strict-mcp-config", "--tools", "",
+        "--system-prompt", instructions, "--json-schema", json.dumps(schema),
+    ]
+    if suggestions_path is not None:
+        # own-process: server -- Claude communicates with this essay-scoped MCP server over stdio; an import cannot serve that protocol.
+        argv += ["--mcp-config", json.dumps({"mcpServers": {"essay_suggestions": {
+            "command": sys.executable,
+            "args": [str((Path(__file__).parent / "suggestion_lookup.py").resolve()), str(suggestions_path.resolve())],
+        }}}), "--allowedTools", "mcp__essay_suggestions__lookup_suggestions"]
+    return argv
+
+
+def build_message(prompt: str, images: list[Path]) -> dict:
+    """The user turn: the prompt, then each image inline in image_number order."""
+    content: list[dict] = [{"type": "text", "text": prompt}]
+    for image in images:
+        media_type = mimetypes.guess_type(image.name)[0] or "image/png"
+        content.append({"type": "image", "source": {
+            "type": "base64", "media_type": media_type, "data": base64.b64encode(image.read_bytes()).decode()}})
+    return {"type": "user", "message": {"role": "user", "content": content}}
+
+
+def final_result(events: Path) -> dict:
+    """The last ``result`` event of a stream-json run, or {} when there is none."""
+    result: dict = {}
+    try:
+        lines = events.read_text().splitlines()
+    except OSError:
+        return result
+    for line in lines:
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get("type") == "result":
+            result = event
+    return result

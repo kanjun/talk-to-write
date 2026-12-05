@@ -38,7 +38,7 @@ class Provider(BaseModel):
 _KINDS = (
     ("chatgpt", "ChatGPT", lambda a: a.get("harness") == "codex" and a.get("reauth_method") == "chatgpt",
      CodexCompletion, chatgpt_models, "gpt-6.2-astra"),
-    ("claude", "Claude", lambda a: a.get("harness") == "claude",
+    ("claude", "Claude", lambda a: a.get("harness") == "claude" and a.get("reauth_method") == "subscription",
      ClaudeCompletion, claude_models, "opus"),
 )
 
@@ -50,13 +50,18 @@ def _account_dir(account_id: str) -> Path | None:
     return path if path.is_dir() else None
 
 
-def connected_providers() -> list[Provider]:
-    """Every usable connected account, the one Thinking should default to first."""
+def connected_providers() -> tuple[list[Provider], dict[str, str]]:
+    """Every usable connected account, the one Thinking should default to first.
+
+    Also returns, by provider key, why a connected account couldn't be used, so a
+    writer who chose that account's model sees the problem instead of silently
+    getting a reply from the other account.
+    """
     index = chat_request("/api/accounts")
     accounts = [a for a in index.get("accounts", []) if isinstance(a.get("id"), str)]
     preferred = [index.get("default"), index.get("mru")]
     ranked: list[tuple[int, int, Provider]] = []
-    problems: list[str] = []
+    problems: dict[str, str] = {}
     for position, (key, name, accepts, completion, list_models, preferred_model) in enumerate(_KINDS):
         rows = [a for a in accounts if accepts(a)]
         if not rows:
@@ -64,12 +69,12 @@ def connected_providers() -> list[Provider]:
         chosen = next((a for wanted in preferred for a in rows if a["id"] == wanted), rows[0])
         account_dir = _account_dir(chosen["id"])
         if account_dir is None:
-            problems.append(f"Your {name} sign-in isn't available on this workspace.")
+            problems[key] = f"Your {name} sign-in isn't available on this workspace."
             continue
         try:
             models = list_models(chosen["id"])
         except ThinkingError as exc:
-            problems.append(str(exc))
+            problems[key] = str(exc)
             continue
         ids = [m["id"] for m in models]
         rank = next((i for i, wanted in enumerate(preferred) if wanted == chosen["id"]), len(preferred))
@@ -78,6 +83,6 @@ def connected_providers() -> list[Provider]:
             default_model=preferred_model if preferred_model in ids else ids[0], completion=completion,
         )))
     if not ranked:
-        raise ThinkingError(problems[0] if problems else
+        raise ThinkingError(next(iter(problems.values()), None) or
                             "Connect a ChatGPT or Claude account in Studio to use Thinking.")
-    return [provider for _, _, provider in sorted(ranked, key=lambda r: (r[0], r[1]))]
+    return [provider for _, _, provider in sorted(ranked, key=lambda r: (r[0], r[1]))], problems

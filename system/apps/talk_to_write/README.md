@@ -44,12 +44,15 @@ subscription (through `codex exec`) or a Claude subscription (through `claude -p
 With both connected, the writer's default account in Studio decides which model
 is selected first (then the most recently used; ChatGPT otherwise), and the
 selector offers both accounts' models, labelled by account. Accounts are re-read
-on every message, so connecting one needs no restart. `thinking_providers.py`
+at most every 30 seconds, so connecting one needs no restart; if Studio doesn't
+answer, the last good list is kept. A writer whose chosen model's account fails
+to load sees that account's error rather than a reply from the other account. `thinking_providers.py`
 owns that choice. One short-lived process runs per reply at high effort; no
 per-document agent stays in memory. `thinking-prompt.md` replaces the built-in
 instructions; the child runs in an empty directory with project guidance,
-settings, skills and shell tools disabled (Claude may Read only attached images,
-copied into that directory). Its one tool reads this document's saved suggestion
+settings, skills and shell tools disabled (Claude gets no built-in tools at all;
+attached images travel inline in its message). Claude runs only on a
+subscription account, never an API key. Its one tool reads this document's saved suggestion
 decisions. Authentication stays with each harness, and an ambient API key is
 removed from the child environment so the subscription is not silently replaced.
 
