@@ -155,7 +155,9 @@ def build_message(prompt: str, images: list[Path]) -> dict:
     """The user turn: the prompt, then each image inline in image_number order."""
     content: list[dict] = [{"type": "text", "text": prompt}]
     for image in images:
-        media_type = mimetypes.guess_type(image.name)[0] or "image/png"
+        media_type = mimetypes.guess_type(image.name)[0]
+        if media_type not in {"image/png", "image/jpeg", "image/gif", "image/webp"}:
+            raise ThinkingError("One attached image isn't in a format the model can read. Please attach it as PNG or JPEG.")
         content.append({"type": "image", "source": {
             "type": "base64", "media_type": media_type, "data": base64.b64encode(image.read_bytes()).decode()}})
     return {"type": "user", "message": {"role": "user", "content": content}}

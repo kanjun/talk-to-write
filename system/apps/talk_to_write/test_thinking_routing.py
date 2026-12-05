@@ -57,13 +57,26 @@ def test_choosing_a_model_remembers_its_account(make, tmp_path):
 
 
 @pytest.mark.parametrize("saved", [{"model": "gpt-6.2-astra", "provider": "chatgpt"}, {"model": "gpt-6.2-astra"}])
-def test_a_failing_chosen_account_shows_its_error(make, tmp_path, saved):
+def test_a_failing_chosen_account_shows_its_error_but_can_be_left(make, tmp_path, saved):
     (tmp_path / "thinking").mkdir()
     (tmp_path / "thinking" / "settings.json").write_text(json.dumps(saved))
     manager = make([provider("claude", "Claude", tmp_path, CLAUDE)],
                    {"chatgpt": "Your subscription's model list isn't available. Try again shortly."})
+    settings = manager.settings()
+    assert settings["model"] == "gpt-6.2-astra"
+    assert "model list isn't available" in settings["error"]
+    assert settings["models"][-1] == {"id": "gpt-6.2-astra", "label": "gpt-6.2-astra (unavailable)", "provider": "chatgpt"}
     with pytest.raises(ThinkingError, match="model list isn't available"):
-        manager.settings()
+        manager.submit("canvas", "doc", "one", "Hello", "r1")
+    assert manager.set_model("opus")["connection"] == "Claude subscription"
+    assert "error" not in manager.settings()
+
+
+def test_a_retired_model_stays_on_its_account(make, tmp_path):
+    (tmp_path / "thinking").mkdir()
+    (tmp_path / "thinking" / "settings.json").write_text(json.dumps({"model": "gpt-old", "provider": "chatgpt"}))
+    manager = make([provider("claude", "Claude", tmp_path, CLAUDE), provider("chatgpt", "ChatGPT", tmp_path, GPT)])
+    assert manager.settings()["model"] == "gpt-6.2-astra"
 
 
 def test_a_disconnected_chosen_account_falls_back_to_the_default(make, tmp_path):

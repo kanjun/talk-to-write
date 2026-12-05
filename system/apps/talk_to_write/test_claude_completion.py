@@ -3,6 +3,8 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from talk_to_write import claude_completion
 from talk_to_write.claude_completion import build_argv, build_message, child_env, final_result
 
@@ -39,6 +41,13 @@ def test_images_travel_inline_in_order(tmp_path):
     assert content[0] == {"type": "text", "text": "prompt"}
     assert [c["source"]["media_type"] for c in content[1:]] == ["image/jpeg", "image/png"]
     assert content[1]["source"]["data"] == "anBlZy1ieXRlcw=="
+
+
+def test_unreadable_image_formats_are_refused(tmp_path):
+    odd = tmp_path / "scan.tiff"
+    odd.write_bytes(b"x")
+    with pytest.raises(claude_completion.ThinkingError, match="PNG or JPEG"):
+        build_message("prompt", [odd])
 
 
 def test_child_env_keeps_only_the_subscription(monkeypatch, tmp_path):

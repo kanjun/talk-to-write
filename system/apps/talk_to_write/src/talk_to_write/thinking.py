@@ -83,8 +83,13 @@ class Thinking:
             self._accounts = (now, providers, problems)
         return providers, problems
 
-    def _resolve(self) -> tuple[dict, Provider, dict[str, Provider]]:
-        """The settings to show, the account the chosen model runs on, and every model's account."""
+    def _resolve(self) -> tuple[dict, Provider | None, dict[str, Provider]]:
+        """The settings to show, the account the chosen model runs on, and every model's account.
+
+        When the chosen model's account can't be loaded, the account is None and the
+        settings carry its error: the picker still opens, listing that model as
+        unavailable, so the writer can move to another account's model.
+        """
         providers, problems = self._connected()
         labelled = len(providers) > 1
         models, by_model = [], {}
@@ -101,14 +106,24 @@ class Thinking:
         with self._lock:
             saved = json.loads(path.read_text()) if path.exists() else {}
         model = saved.get("model")
+        # Settings saved before Claude was supported have no provider; they were all ChatGPT.
+        saved_key = saved.get("provider", "chatgpt")
+        error = None
         if model not in by_model:
-            # Settings saved before Claude was supported have no provider; they were all ChatGPT.
-            if model and saved.get("provider", "chatgpt") in problems:
-                raise ThinkingError(problems[saved.get("provider", "chatgpt")])
-            model = providers[0].default_model
-        provider = by_model[model]
+            same_account = next((p for p in providers if p.key == saved_key), None)
+            if model and saved_key in problems:
+                error = problems[saved_key]
+                models.append({"id": model, "label": f"{model} (unavailable)", "provider": saved_key})
+            elif model and same_account is not None:
+                # A model the account no longer offers: stay on that account.
+                model = same_account.default_model
+            else:
+                model = providers[0].default_model
+        provider = by_model.get(model) if error is None else None
         settings = {"model": model, "effort": "high", "models": models,
-                    "connection": provider.name + " subscription"}
+                    "connection": provider.name + " subscription" if provider else "Unavailable"}
+        if error is not None:
+            settings["error"] = error
         return settings, provider, by_model
 
     def settings(self) -> dict:
@@ -173,6 +188,8 @@ class Thinking:
         if not begin and not text.strip() and not images:
             raise ThinkingError("Write a message before sending.")
         settings, provider, _ = self._resolve()
+        if provider is None:
+            raise ThinkingError(settings.get("error") or "That model isn't offered by your connected accounts.")
         entry = self.read_entry(side, kind, item_id)
         background = self.read_context(entry) if self.read_context else {}
         with self._lock:

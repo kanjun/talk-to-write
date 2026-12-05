@@ -256,6 +256,7 @@ class ThinkingView {
       }));
       this.model.value = settings.model;
       this.selectedModel = settings.model;
+      if (settings.error) this.status.textContent = settings.error;
       if (!conversation.messages.some((m) => !m.imported)) await this.send(true);
       else this.schedule();
     } catch (err) {
