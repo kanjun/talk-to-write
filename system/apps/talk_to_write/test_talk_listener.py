@@ -97,7 +97,8 @@ def test_only_the_small_bundle_is_kept_with_the_app():
 
 
 def test_the_speech_runtime_is_served_from_the_chats_build(monkeypatch, tmp_path):
-    assert runner.VOICE_RUNTIME_DIR == Path("system/apps/chat/imbue/chat/static/assets/voice")
+    # Found from the app's own place in the workspace, whatever folder the app was started from.
+    assert runner.VOICE_RUNTIME_DIR == APP_DIR.resolve().parent / "chat/imbue/chat/static/assets/voice"
     for name in RUNTIME_FILES:
         (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / name).write_bytes(b"runtime " + name.encode())
