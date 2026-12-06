@@ -40,7 +40,8 @@ function toast(text, undo) {
   $("undoBtn").onclick = async () => { $("toast").hidden = true; await undo(); };
   $("toast").hidden = false;
   clearTimeout(toast.t);
-  toast.t = setTimeout(() => ($("toast").hidden = true), undo ? 6000 : 3500);
+  // Long enough to read: a sentence about why talking stopped is longer than "Accepted".
+  toast.t = setTimeout(() => ($("toast").hidden = true), undo ? 6000 : Math.max(3500, text.length * 60));
 }
 
 // A second tap on the same button confirms something that can't be undone.
@@ -2061,11 +2062,21 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape") stopPlacin
 
 // ---------------------------------------------------------------------------
 // The mic: tap to talk, tap again to send; while a reply is read aloud, tap stops it.
+//
+// Two listeners turn speech into words. On a phone or tablet (a finger is the pointer) it is the
+// browser's own speech recognition, which phones do well. On a computer it is the workspace's
+// on-device dictation (static/voice/, built by voice/build.sh): the speech model runs in this page,
+// so talking works where the browser has no speech service of its own, as in the Imbue Studio
+// desktop app. A computer whose page can't run it falls back to the browser's own.
 // ---------------------------------------------------------------------------
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
 const mic = $("mic");
-let rec = null, listening = false, finalText = "", interimText = "", voiceOn = localStorage.getItem("ttw-voice") !== "off";
+let listening = false, finalText = "", interimText = "", voiceOn = localStorage.getItem("ttw-voice") !== "off";
+// A line about getting the listener ready (the speech model's first download), shown until words come.
+let voiceStatus = "";
 let recordingContext = null;
+// The listener of the recording under way, or being sent: { start(), stop(), abort(), stopWaitMs }.
+let listener = null;
 $("voiceToggle").classList.toggle("off", !voiceOn);
 
 function refreshBubble() {
@@ -2076,29 +2087,97 @@ function showLive() {
   const box = $("liveText");
   // Follow the newest words, unless the writer has scrolled up to reread.
   const atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 24;
-  box.innerHTML = finalText || interimText ? `<span class="final">${esc(finalText)}</span> ${esc(interimText)}` : "";
+  box.innerHTML = finalText || interimText ? `<span class="final">${esc(finalText)}</span> ${esc(interimText)}`
+    : voiceStatus ? `<span class="status">${esc(voiceStatus)}</span>` : "";
   refreshBubble();
   if (atEnd) box.scrollTop = box.scrollHeight;
 }
 
-function startListening() {
-  if (!SR) { toast("This browser can't turn speech into text. Use the keyboard's dictation key in the chat instead."); return; }
+const isTouchDevice = () => matchMedia("(pointer: coarse)").matches;
+let voiceModule = null;
+// The on-device listener's module, fetched the first time a computer's writer taps Talk.
+function loadVoice() {
+  voiceModule ??= import(`/voice/voice.js?v=${window.PAGE_VERSION}`).catch((err) => { voiceModule = null; throw err; });
+  return voiceModule;
+}
+// The on-device listener needs the speech runtime from the workspace chat's build; a workspace on an older
+// Studio release has none, and the browser's own listener (where there is one) is used instead.
+const OLD_WORKSPACE_MESSAGE = "Talking on this computer needs a newer Studio workspace. Talk from your phone, or open Talk to Write in a Chrome tab.";
+let runtimePresent = null;
+function hasSpeechRuntime() {
+  runtimePresent ??= fetch("/voice/assets/voice/vad/silero_vad_v5.onnx", { method: "HEAD", cache: "no-store" })
+    .then((r) => r.ok, () => false);
+  return runtimePresent;
+}
+async function pickListener() {
+  if (!isTouchDevice()) {
+    if (!(await hasSpeechRuntime())) return SR ? browserListener() : OLD_WORKSPACE_MESSAGE;
+    try {
+      const voice = await loadVoice();
+      if (voice.isSupported()) return deviceListener(voice);
+    } catch (err) { console.warn("On-device talking isn't available here:", err); }
+  }
+  return SR ? browserListener() : null;
+}
+
+async function startListening() {
   primeSpeech();
   recordingContext = screen();
-  finalText = ""; interimText = "";
+  finalText = ""; interimText = ""; voiceStatus = "";
   listening = true;
   mic.classList.add("rec"); mic.title = "Send";
   keepAwake();
+  const take = listener = {};
+  const picked = await pickListener();
+  // Tapped again (or discarded) while the listener was being picked: nothing was heard.
+  if (listener !== take) return;
+  if (!picked || typeof picked === "string") {
+    listener = null; listening = false; stopUi();
+    toast(picked || "This browser can't turn speech into text. Use the keyboard's dictation key in the chat instead.");
+    return;
+  }
+  listener = picked;
+  picked.start();
+}
+
+// Talking stopped on its own (no microphone, no speech service, a failed download): say why, and send
+// what was heard, as a tap would have.
+function endRecording(problem) {
+  if (problem) toast(problem);
+  if (!listening) return;
+  const current = listener;
+  listening = false; stopUi(); sendQueued = true;
+  finishSend();
+  current?.abort?.();
+}
+
+// The browser's own speech recognition: what phones use.
+const BROWSER_SPEECH_PROBLEMS = {
+  "not-allowed": () => window.top !== window
+    ? "The microphone isn't allowed in this window. Allow it and try again, or open Talk to Write in its own browser tab."
+    : "The microphone isn't allowed for this page. Allow it in your browser's settings.",
+  "service-not-allowed": () => BROWSER_SPEECH_PROBLEMS["not-allowed"](),
+  network: () => "This browser couldn't reach its speech service, so talking stopped. Check your connection and try again.",
+  "audio-capture": () => "No microphone was found. Connect one and try again.",
+  "language-not-supported": () => "This browser can't turn your language into text.",
+};
+// A recognizer that ends this soon after starting, this many times in a row with nothing heard, isn't working.
+const QUICK_END_MS = 1000, QUICK_ENDS_ALLOWED = 3;
+function browserListener() {
+  let rec = null, startedAt = 0, quickEnds = 0;
+  const self = { stopWaitMs: 1500 };
   const begin = () => {
     rec = new SR();
     // A recording the writer discarded can still report or end after the writer's started the next one: ignored.
     const me = rec;
+    startedAt = Date.now();
     rec.lang = navigator.language || "en-US";
     rec.continuous = true;
     rec.interimResults = true;
     rec.onresult = (e) => {
       // Words the phone hands over after the recording was sent (or thrown away) would sit in the bubble: ignored.
       if (rec !== me || (!listening && !sendQueued)) return;
+      quickEnds = 0;
       interimText = "";
       for (let i = e.resultIndex; i < e.results.length; i++) {
         const r = e.results[i];
@@ -2109,18 +2188,83 @@ function startListening() {
       showLive();
     };
     rec.onerror = (e) => {
-      if (e.error === "not-allowed" || e.error === "service-not-allowed") {
-        listening = false; stopUi();
-        toast(window.top !== window
-          ? "The mic can't be used inside a workspace window yet. Talk from your phone, or open Talk to Write in its own browser tab."
-          : "The microphone isn't allowed for this page. Allow it in your browser's settings.");
-      }
+      // Silence and our own abort are part of listening; anything else ends the recording, visibly.
+      if (rec !== me || e.error === "no-speech" || e.error === "aborted") return;
+      const problem = BROWSER_SPEECH_PROBLEMS[e.error];
+      rec = null;
+      endRecording(problem ? problem() : `Talking stopped (${e.error}). Try again.`);
     };
     // Phones stop listening after a pause; keep going until the mic is tapped again.
-    rec.onend = () => { if (rec !== me) return; if (listening) { try { begin(); } catch { /* already restarting */ } } else finishSend(); };
+    rec.onend = () => {
+      if (rec !== me) return;
+      if (!listening) { finishSend(); return; }
+      if (Date.now() - startedAt < QUICK_END_MS && ++quickEnds >= QUICK_ENDS_ALLOWED) {
+        rec = null;
+        endRecording("Talking keeps stopping in this browser. Try again, or open Talk to Write in another browser.");
+        return;
+      }
+      try { begin(); } catch { /* already restarting */ }
+    };
     rec.start();
   };
-  begin();
+  self.start = begin;
+  self.stop = () => { try { rec.stop(); } catch { finishSend(); } };
+  self.abort = () => { const r = rec; rec = null; try { r?.abort(); } catch { /* already stopped */ } };
+  return self;
+}
+
+// The workspace's on-device dictation: what computers use.
+function deviceListener(voice) {
+  // dropped: the writer threw the recording away, so nothing more from it is shown.
+  let session = null, dropped = false;
+  const self = { stopWaitMs: 15000 };
+  const mine = () => listener === self && !dropped;
+  const setStatus = (status) => { if (mine()) { voiceStatus = status || ""; showLive(); } };
+  self.start = async () => {
+    if (!voice.isReady()) {
+      try { await voice.prepare(setStatus); }
+      catch (err) { if (mine()) endRecording(err.message); return; }
+      if (!mine() || !listening) return;
+    }
+    session = voice.createSession({
+      onState: (state) => {
+        if (!mine()) return;
+        setStatus(state === "starting" ? "Opening the microphone..." : "");
+        // It stopped by itself (the microphone failed, talking started in another window): keep what was heard.
+        if (state === "idle" && listening) endRecording(null);
+      },
+      onFinalWords: (words) => {
+        if (!mine() || !words.trim()) return;
+        finalText = (finalText + " " + words.trim()).trim();
+        keepLive(); showLive();
+      },
+      onTentativeWords: (words) => {
+        if (!mine()) return;
+        interimText = words.trim();
+        keepLive(); showLive();
+      },
+      onProblem: (message) => { if (!dropped) endRecording(message); },
+    });
+    await session.start();
+  };
+  // Finish the words already heard, then send.
+  self.stop = async () => {
+    const current = session;
+    if (current) {
+      if (current.state === "listening") await current.stop();
+      else await current.cancel();
+      current.dispose();
+    }
+    if (listener === self) finishSend();
+  };
+  // Stop listening; the writer throwing the recording away also silences anything it still has to say.
+  self.abort = (byWriter) => {
+    if (byWriter) dropped = true;
+    const current = session;
+    session = null;
+    if (current) current.cancel().finally(() => current.dispose());
+  };
+  return self;
 }
 
 function stopUi() { mic.classList.remove("rec"); mic.title = "Talk"; releaseAwake(); }
@@ -2144,17 +2288,20 @@ let sendQueued = false;
 function stopAndSend() {
   listening = false; stopUi(); sendQueued = true;
   mic.classList.add("sending");
-  try { rec.stop(); } catch { finishSend(); }
-  setTimeout(() => { if (sendQueued) finishSend(); }, 1500);
+  const current = listener;
+  // Tapped before a listener was picked: nothing was heard.
+  if (!current || !current.stop) { finishSend(); return; }
+  current.stop();
+  setTimeout(() => { if (sendQueued && listener === current) finishSend(); }, current.stopWaitMs);
 }
 
 async function finishSend() {
   if (!sendQueued) return;
   sendQueued = false;
-  rec = null;
+  listener = null;
   mic.classList.remove("sending");
   const text = (finalText + " " + interimText).trim();
-  finalText = interimText = "";
+  finalText = interimText = voiceStatus = "";
   showLive();
   if (text) await send(text, {}, recordingContext);
 }
@@ -2164,9 +2311,9 @@ function discardRecording() {
   const text = (finalText + " " + interimText).trim();
   const context = recordingContext;
   listening = false; sendQueued = false; stopUi();
-  try { rec.abort(); } catch { /* already stopped */ }
-  rec = null;
-  finalText = interimText = "";
+  listener?.abort?.(true);
+  listener = null;
+  finalText = interimText = voiceStatus = "";
   dropLive();
   showLive();
   toast("Recording discarded", text ? () => send(text, {}, context) : undefined);
