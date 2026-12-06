@@ -1,6 +1,7 @@
 from pathlib import Path
 
 import pytest
+from browser_launch import CHROMIUM_EXECUTABLE
 from playwright.sync_api import sync_playwright
 
 pytestmark = pytest.mark.browser
@@ -33,7 +34,7 @@ SETUP = """() => {
 @pytest.fixture
 def page():
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(executable_path="/opt/fortress/tilion-fortress/tilion", headless=True)
+        browser = playwright.chromium.launch(executable_path=CHROMIUM_EXECUTABLE, headless=True)
         page = browser.new_page()
         page.route("http://127.0.0.1:33445/**", lambda route: route.fulfill(body=PAGE, content_type="text/html"))
         page.goto("http://127.0.0.1:33445/")

@@ -1,8 +1,8 @@
 from pathlib import Path
 
 import pytest
+from browser_launch import CHROMIUM_EXECUTABLE
 from playwright.sync_api import sync_playwright
-
 from talk_to_write.render import render
 
 EDITOR = Path(__file__).parent / "src/talk_to_write/static/editor.js"
@@ -20,7 +20,7 @@ APP = (EDITOR.parent / "app.js").read_text()
 def test_rendered_passages_round_trip_to_the_correct_source_occurrence(passage):
     source = "\n\n".join([passage, "Unique middle paragraph.", passage]) + "\n\n[^note]: Note words."
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(executable_path="/opt/fortress/tilion-fortress/tilion")
+        browser = playwright.chromium.launch(executable_path=CHROMIUM_EXECUTABLE)
         page = browser.new_page()
         page.set_content("<article>" + render(source) + "</article>")
         page.add_script_tag(path=str(EDITOR))
@@ -48,7 +48,7 @@ def test_rendered_passages_round_trip_to_the_correct_source_occurrence(passage):
 @pytest.mark.browser
 def test_ambiguous_or_unsupported_rendering_is_not_guessed():
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(executable_path="/opt/fortress/tilion-fortress/tilion")
+        browser = playwright.chromium.launch(executable_path=CHROMIUM_EXECUTABLE)
         page = browser.new_page()
         page.set_content("<article><p>Changed passage.</p><p>Repeated passage.</p></article>")
         page.add_script_tag(path=str(EDITOR))
@@ -62,7 +62,7 @@ def test_viewport_snapshot_ignores_selection_and_freezes_before_blur():
     helpers = APP.split("let editViewport =", 1)[1].split("// Follow actual keyboard geometry changes.", 1)[0]
     source = "\n\n".join(f"Paragraph {i} has words that wrap over several lines. " * 4 for i in range(25))
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(executable_path="/opt/fortress/tilion-fortress/tilion")
+        browser = playwright.chromium.launch(executable_path=CHROMIUM_EXECUTABLE)
         page = browser.new_page(viewport={"width": 390, "height": 844})
         page.set_content("""<style>#docScroll{height:600px;overflow:auto;width:350px}
             .cm-scroller{overflow:visible!important}.cm-content{font:17px/24px serif}</style>
