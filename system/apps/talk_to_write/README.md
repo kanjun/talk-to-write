@@ -30,52 +30,53 @@ use the read-aloud toggle; typing never triggers speech. Everything said or type
 also kept word for word in `transcript.jsonl` and in one readable history per
 document group under `threads/`.
 
-Every model request includes the freshly read whole draft, the latest focused
-conversation (selected passages and comments, without old document snapshots), the
-document's essay intentions (explicit essay-wide aims distilled from the writer's own
-comments), and the reply preferences set in the app's settings (a mode and five
-dials). `thinking-prompt.md` holds the writing-craft instructions: reader knowledge
-and earned argument, movement and tension, whole-essay judgment, discussion first
-when the writer is exploring, direct edits when they ask, and adapting to each
-writer's own draft and stated preferences rather than a house style.
+### Listening on a phone and on a computer
 
-Thinking runs on whichever AI account is connected in Studio: a ChatGPT
-subscription (through `codex exec`) or a Claude subscription (through `claude -p`).
-With both connected, the writer's default account in Studio decides which model
-is selected first (then the most recently used; ChatGPT otherwise), and the
-selector offers both accounts' models, labelled by account. Accounts are re-read
-at most every 30 seconds, so connecting one needs no restart; if Studio doesn't
-answer, the last good list is kept. A writer whose chosen model's account fails
-to load sees that account's error rather than a reply from the other account. `thinking_providers.py`
-owns that choice. One short-lived process runs per reply at high effort; no
-per-document agent stays in memory. `thinking-prompt.md` replaces the built-in
-instructions; the child runs in an empty directory with project guidance,
-settings, skills and shell tools disabled (Claude gets no built-in tools at all;
-attached images travel inline in its message). Claude runs only on a
-subscription account, never an API key. Its one tool reads this document's saved suggestion
-decisions. Authentication stays with each harness, and an ambient API key is
-removed from the child environment so the subscription is not silently replaced.
+The microphone turns speech into words with one of two listeners, picked when the
+writer taps it:
 
-`thinking/` under the app's data directory holds entry identities, conversations,
-model settings, intentions, and each run's inputs and outputs. Unsent drafts stay on
-the device. A restart interrupts pending replies honestly; retry keeps the original
-message. Stop cancels the current child process and keeps the conversation.
+- **A phone or tablet** (a finger is the pointer) uses the browser's own speech
+  recognition (`webkitSpeechRecognition`), which phones do well.
+- **A computer** uses the workspace's on-device dictation
+  (`system/libs/workspace_voice`, the same engine as the chat's mic): a speech model
+  runs in the page, in a worker, so talking works where the browser has no speech
+  service of its own, as in the Imbue Studio desktop app (Electron). The first tap
+  downloads the model once from Hugging Face (roughly 60 to 250 MB, larger where the
+  computer has WebGPU; its progress shown in the bubble); the browser keeps it after that. A computer whose page can't run it (no
+  secure context, audio worklet, WebAssembly or workers) falls back to the browser's
+  own recognition.
 
-The validated response model defines both the expected reply and the generated output
-schema. The app checks the current document revision before submitting changes, keeps
-unplaced wording in the conversation, and writes accepted suggestions through the
-versioned document mechanism. Neither the thinking model nor its subprocess gets
-direct access to the app's data.
+Either way the mic behaves the same: tap to talk and tap to send, live words in the
+bubble, Discard with Undo, words kept on the device until the app has them
+(`ttw-live`, `ttw-outbox`), and a tap while a reply is read aloud stops it. When
+listening fails (the microphone blocked or missing, the browser's speech service
+unreachable, the model's download failing, or a recognizer that keeps ending at
+once), the mic stops, a message says why, and what was heard so far is sent.
 
-## Suggest edits
+`app.toml` declares `uses_microphone = true`, so the workspace hands the app's
+window the microphone (and the screen wake lock that keeps a phone awake while it
+listens); without it a framed page can't listen at all.
 
-The Suggest edits button asks Claude (through `claude -p` on the workspace's Claude
-access) for an editor's read of the whole piece, then line edits per section that
-follow it. Each suggestion is reviewed on its own in Writing. What makes a good edit
-lives in `.agents/skills/suggest-voice-edits/editing-guide.md`. Voice comes from the
-draft itself, plus optional samples of the writer's own finished writing in
-`voice/passages.jsonl` (empty by default; the suggest-voice-edits skill's tool builds
-it from files the writer chooses).
+The computer's listener is built output, like `editor.js`: `voice/build.sh` builds
+`src/talk_to_write/static/voice/voice.js` (the page's module, which `app.js` imports on
+the first tap) and `engine-worker.js` (the worker the model runs in), served at
+`/voice/`, from `voice/voice.ts` and the workspace's voice library. The speech
+runtime's own files (ONNX Runtime's WebAssembly, the speech detector's worklet and
+model, about 38 MB) are not kept with the app: every workspace's chat build already
+ships them, and the app serves them at `/voice/assets/voice/` from
+`system/apps/chat/imbue/chat/static/assets/voice/` (`TALK_TO_WRITE_VOICE_RUNTIME_DIR`
+overrides it). If they are missing, the mic says so plainly instead of listening.
+
+The bundle's runtime code must match those files exactly. The build pins both to the
+workspace's npm lock (`system/package-lock.json`): `voice/fetch_packages.mjs` fetches
+just the packages the bundle needs at the lock's versions (checked against its
+hashes) rather than running a full `npm install`, and `voice/build.mjs` then compares
+the library's list of runtime files, made from those packages, byte for byte with
+the chat's built copies, failing the build on any difference (set `CHAT_STATIC` to
+another checkout's `system/apps/chat/imbue/chat/static` when this one has no chat
+build). Rebuild after the workspace's voice library or its lock changes. The build
+needs a workspace checkout; outside one the built files work as they are, given the
+runtime files at that path.
 
 ## Data
 

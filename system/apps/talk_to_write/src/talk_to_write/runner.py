@@ -112,7 +112,15 @@ def page_version() -> str:
         int(
             max(
                 (STATIC_DIR / n).stat().st_mtime
-                for n in ("app.js", "app.css", "editor.js", "index.html", "thinking.js", "thinking-images.js")
+                for n in (
+                    "app.js",
+                    "app.css",
+                    "editor.js",
+                    "index.html",
+                    "thinking.js",
+                    "thinking-images.js",
+                    "voice/voice.js",
+                )
             )
         )
     )
@@ -146,9 +154,45 @@ def put_talk_settings() -> Response:
 
 @app.route("/static/<name>")
 def static_file(name: str) -> Response:
-    if name not in {"app.js", "app.css", "editor.js", "thinking.js", "thinking-images.js"}:
+    if name not in {"app.js", "app.css", "editor.js", "thinking.js", "thinking-images.js", "tour.js"}:
         abort(404)
     return send_file((STATIC_DIR / name).absolute(), max_age=0)
+
+
+VOICE_DIR = STATIC_DIR / "voice"
+VOICE_TYPES = {
+    ".js": "text/javascript",
+    ".mjs": "text/javascript",
+    ".wasm": "application/wasm",
+    ".onnx": "application/octet-stream",
+}
+
+
+# The speech runtime's own files (ONNX Runtime's WebAssembly, the speech detector's worklet and model) are not
+# kept here: every workspace's chat build already ships them, at the versions voice/build.sh pins the bundle to.
+VOICE_RUNTIME_DIR = Path(
+    os.environ.get("TALK_TO_WRITE_VOICE_RUNTIME_DIR", "system/apps/chat/imbue/chat/static/assets/voice")
+)
+
+
+def _send_voice_file(root: Path, name: str) -> Response:
+    path = (root / name).resolve()
+    if not path.is_relative_to(root.resolve()) or not path.is_file() or path.suffix not in VOICE_TYPES:
+        abort(404)
+    return send_file(path, mimetype=VOICE_TYPES[path.suffix], max_age=0)
+
+
+@app.route("/voice/<path:name>")
+def voice_file(name: str) -> Response:
+    """The Talk button's on-device listener for computers, built by voice/build.sh: its module and the worker
+    the speech model runs in."""
+    return _send_voice_file(VOICE_DIR, name)
+
+
+@app.route("/voice/assets/voice/<path:name>")
+def voice_runtime_file(name: str) -> Response:
+    """The speech runtime's own files, served from the workspace chat's build."""
+    return _send_voice_file(VOICE_RUNTIME_DIR, name)
 
 
 @app.route("/icon.svg")
