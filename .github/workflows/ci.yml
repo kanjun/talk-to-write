@@ -8,8 +8,9 @@ on:
 
 jobs:
   # Changelog gate. Diffs the PR branch against its real base branch and fails
-  # if any touched project is missing its per-PR changelog entry. Pure stdlib,
-  # so no `uv sync`; just enough git history to compute the diff.
+  # if any touched project is missing its per-PR changelog entry. The gate is a
+  # workspace script, so it runs from a frozen sync of the scripts package, the
+  # way agents run it (`uv run --no-sync`), plus enough git history for the diff.
   #
   # Opt-in: this job only runs when the repository variable ENFORCE_CHANGELOG is
   # set to 'true' (Settings -> Secrets and variables -> Actions -> Variables).
@@ -46,13 +47,17 @@ jobs:
           git update-ref "refs/remotes/origin/${CHANGELOG_BASE_REF}" FETCH_HEAD
           git rev-parse --verify "refs/remotes/origin/${CHANGELOG_BASE_REF}" >/dev/null
 
-      - name: Set up Python
-        uses: actions/setup-python@v6
+      - name: Install uv
+        uses: astral-sh/setup-uv@18d369b23da25a81e9458561248e1aafff6a70fa # v10.3.1
         with:
-          python-version: '3.12'
+          # UV_VERSION in system/scripts/setup_system.sh: another uv writes uv.lock differently.
+          version: "0.13.4"
+
+      - name: Sync the scripts package
+        run: uv sync --frozen --package workspace-scripts
 
       - name: Check changelog entries
-        run: python system/scripts/check_changelog_entries.py
+        run: uv run --no-sync system/scripts/workspace_scripts/check_changelog_entries.py
 
   # The mngr pin must name the public mirror before a branch merges: a private
   # pin builds only with a credential, which no user's machine and no CI here
@@ -75,8 +80,9 @@ jobs:
   # This repo publishes one app, Talk to Write, from a copy of a whole workspace.
   # The workspace's own suites (root, chat, system_interface and the system/
   # frontends) need a full workspace image to pass and are the template's to
-  # test, so CI here checks only what this repo owns: that the lockfile installs
-  # and that the Talk to Write app's tests pass.
+  # test, so CI here checks only what this repo owns: that the lockfiles match
+  # their projects and that the Talk to Write app installs from its own project
+  # and its tests pass.
   test:
     # Pinned, not ubuntu-latest: ubuntu-latest became 26.04, where
     # `playwright install --with-deps chromium` (playwright==1.58.0) fails with
@@ -108,19 +114,27 @@ jobs:
       # uv sync silently UPDATES a stale lock rather than failing, so without
       # this gate a pyproject change merged without `uv lock` passes CI while
       # shipping a lockfile that breaks every `uv sync --frozen` build path
-      # (build_workspace.sh, install_dependencies.sh).
-      - name: Check uv.lock matches pyproject
+      # (build_workspace.sh, install_dependencies.sh). Talk to Write is a
+      # standalone uv project with its own lock, so both locks are checked.
+      - name: Check uv.lock matches pyproject (root)
         run: uv lock --check
 
-      - name: Install Python dependencies
-        run: uv sync --all-packages
+      - name: Check uv.lock matches pyproject (Talk to Write)
+        working-directory: system/apps/talk_to_write
+        run: uv lock --check
+
+      # The app runs from its own venv, synced from its own lock, the way its
+      # supervisord program starts it.
+      - name: Install the Talk to Write app's dependencies
+        working-directory: system/apps/talk_to_write
+        run: uv sync --locked
 
       # The app's browser tests fall back to Playwright's own Chromium when the
       # workspace's Fortress build is absent (system/apps/talk_to_write/browser_launch.py).
       - name: Install Playwright browsers
+        working-directory: system/apps/talk_to_write
         run: uv run playwright install --with-deps chromium
 
       - name: Run the Talk to Write app's tests
         working-directory: system/apps/talk_to_write
         run: uv run pytest
-
