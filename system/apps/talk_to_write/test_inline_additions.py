@@ -1,6 +1,7 @@
 from pathlib import Path
 
 import pytest
+from browser_launch import CHROMIUM_EXECUTABLE
 from playwright.sync_api import sync_playwright
 
 SOURCE = (Path(__file__).parent / "src/talk_to_write/static/app.js").read_text()
@@ -20,7 +21,7 @@ STUBS = """
 
 
 def _page(playwright):
-    browser = playwright.chromium.launch(executable_path="/opt/fortress/tilion-fortress/tilion")
+    browser = playwright.chromium.launch(executable_path=CHROMIUM_EXECUTABLE)
     page = browser.new_page()
     page.set_content("<article><p>Original.</p><h2>Next slide</h2></article>")
     page.add_script_tag(content=STUBS + HELPERS + DIFF + CARD_STATE + PLACE_EDIT)
@@ -144,7 +145,7 @@ def test_partial_paragraph_replacement_does_not_cross_out_kept_sentences():
 def test_return_to_reading_keeps_wrapped_text_through_keyboard_resize():
     helpers = "function readingPlaceRange(place)" + SOURCE.split("function readingPlaceRange(place)", 1)[1].split("\nlet stopping = false;", 1)[0]
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(executable_path="/opt/fortress/tilion-fortress/tilion")
+        browser = playwright.chromium.launch(executable_path=CHROMIUM_EXECUTABLE)
         page = browser.new_page(viewport={"width": 390, "height": 844})
         page.set_content("""
             <style>#docScroll {height:700px;overflow:auto;width:330px}
@@ -198,7 +199,7 @@ def test_return_to_reading_keeps_wrapped_text_through_keyboard_resize():
 def test_finishing_editing_keeps_scroll_when_no_text_anchor_matches():
     transition = "async function backToReading(place)" + SOURCE.split("async function backToReading(place)", 1)[1].split("\nlet uploadKind", 1)[0]
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(executable_path="/opt/fortress/tilion-fortress/tilion")
+        browser = playwright.chromium.launch(executable_path=CHROMIUM_EXECUTABLE)
         page = browser.new_page(viewport={"width": 390, "height": 844})
         page.set_content("""
             <div id="docScroll" style="height:600px;overflow:auto">
