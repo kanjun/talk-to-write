@@ -773,7 +773,7 @@ def thinking_conversation() -> Response:
 
 @app.route("/api/thinking", methods=["POST"])
 def thinking_send() -> Response:
-    """Send a thought on the existing ChatGPT subscription and save the exchange."""
+    """Send a thought on the connected ChatGPT or Claude account and save the exchange."""
     data = request.get_json(force=True)
     return thinking_response(submit_thought(
         data.get("side", "canvas"), data.get("kind", "doc"), data.get("id", ""),
@@ -810,7 +810,7 @@ def thinking_cancel() -> Response:
 
 @app.route("/api/thinking/settings", methods=["GET", "PUT"])
 def thinking_settings() -> Response:
-    """Choose a thinking model offered by your existing ChatGPT subscription."""
+    """Choose a thinking model offered by your connected ChatGPT or Claude account."""
     if request.method == "PUT":
         return jsonify(thinking.set_model(request.get_json(force=True).get("model", "")))
     return jsonify(thinking.settings())

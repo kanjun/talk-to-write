@@ -7,7 +7,8 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from talk_to_write.codex_completion import CodexCompletion, ThinkingError
+from talk_to_write.codex_completion import ThinkingError
+from talk_to_write.thinking_providers import Completion
 from talk_to_write.thinking_focus import focused_message
 
 
@@ -26,22 +27,23 @@ class EssayIntentions:
     def __init__(self, root: Path):
         self.root = root
         self.lock = threading.RLock()
-        self.active: dict[str, CodexCompletion] = {}
+        self.active: dict[str, Completion] = {}
 
     def read(self, identity: str) -> dict:
         path = self.root / identity / 'summary.json'
         return json.loads(path.read_text()) if path.exists() else {'intentions': [], 'processed': []}
 
-    def schedule(self, identity: str, account: Path, model: str) -> None:
+    def schedule(self, identity: str, account: Path, model: str, completion_class: type[Completion]) -> None:
+        """Summarize new author messages on the same account and model as the reply."""
         with self.lock:
             if identity in self.active:
                 return
-            completion = CodexCompletion()
+            completion = completion_class()
             self.active[identity] = completion
             threading.Thread(target=self._run, args=(identity, account, model, completion),
                              name='essay-intentions-' + identity[:8], daemon=True).start()
 
-    def _run(self, identity: str, account: Path, model: str, completion: CodexCompletion) -> None:
+    def _run(self, identity: str, account: Path, model: str, completion: Completion) -> None:
         try:
             while not completion.cancelled.is_set():
                 conversation = json.loads((self.root.parent / 'conversations' / (identity + '.json')).read_text())

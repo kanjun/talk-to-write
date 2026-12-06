@@ -42,17 +42,25 @@ class ThinkingView {
     };
     this.model.onchange = async () => {
       const previous = this.selectedModel;
+      let openNow = false;
       this.modelSaving = true; this.model.disabled = true;
       this.sendButton.disabled = true;
       try {
         const settings = await this.api("/api/thinking/settings", { method: "PUT", json: { model: this.model.value } });
         this.selectedModel = settings.model;
         if (this.conversation?.status === "running") this.toast("Model changed for your next reply.");
+        else if (this.conversation) {
+          // A working model replaces the broken account's error on the status line, and a new piece whose
+          // opening reply failed on that account gets it now, as it would have on load.
+          this.draw();
+          openNow = this.active && !this.conversation.messages.some((m) => !m.imported);
+        }
       } catch (err) { this.model.value = previous; this.toast(err.message); }
       finally {
         this.modelSaving = false; this.model.disabled = false;
         this.sendButton.disabled = !this.conversation || this.conversation.status === "running" || this.sending || !!this.attachments?.pending();
       }
+      if (openNow) await this.send(true);
     };
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "visible" && this.active) this.poll();
@@ -256,6 +264,7 @@ class ThinkingView {
       }));
       this.model.value = settings.model;
       this.selectedModel = settings.model;
+      if (settings.error) this.status.textContent = settings.error;
       if (!conversation.messages.some((m) => !m.imported)) await this.send(true);
       else this.schedule();
     } catch (err) {

@@ -167,3 +167,45 @@ def test_intentions_menu_preserves_draft_and_shows_original_comments(page):
     page.keyboard.press('Escape')
     assert not page.locator('#intentionsDialog').is_visible()
     assert page.locator('#thinkingInput').input_value() == 'My unsent thought'
+
+
+BROKEN_ACCOUNT = """(messages) => {
+  conversation.messages = messages;
+  window.sends = [];
+  window.accountBroken = true;
+  view.api = async (path, options) => {
+    if (path === '/api/thinking/settings') {
+      if (options?.method === 'PUT') return {models: [], model: options.json.model};
+      return {models: [{id: 'broken', label: 'Broken (unavailable)'}, {id: 'working', label: 'Working'}], model: 'broken',
+              error: 'ChatGPT: the model list isn’t available'};
+    }
+    if (path === '/api/thinking') {
+      window.sends.push(options.json);
+      if (window.accountBroken) throw new Error('ChatGPT: the model list isn’t available');
+      return {...conversation, status: 'running', request_id: options.json.request_id,
+              messages: [{id: options.json.request_id, role: 'user', begin: true}]};
+    }
+    return JSON.parse(JSON.stringify(conversation));
+  };
+}"""
+
+
+def test_switching_to_a_working_model_clears_the_broken_accounts_error(page):
+    page.evaluate(BROKEN_ACCOUNT, [{"id": "reply", "role": "assistant", "text": "A previous reply.", "html": "<p>A previous reply.</p>"}])
+    page.evaluate("async () => { await view.show(true); }")
+    assert page.locator("#thinkingStatus").inner_text() == "ChatGPT: the model list isn’t available"
+    page.locator("#thinkingModel").select_option("working")
+    page.wait_for_function("document.querySelector('#thinkingStatus').textContent === ''")
+    assert page.evaluate("window.sends.length") == 0
+
+
+def test_a_new_pieces_failed_opening_is_sent_again_once_a_working_model_is_chosen(page):
+    page.evaluate(BROKEN_ACCOUNT, [])
+    page.evaluate("async () => { await view.show(true); }")
+    assert page.evaluate("window.sends.length") == 1
+    assert page.locator("#thinkingStatus").inner_text() == "ChatGPT: the model list isn’t available"
+    page.evaluate("window.accountBroken = false")
+    page.locator("#thinkingModel").select_option("working")
+    page.wait_for_function("window.sends.length === 2")
+    assert page.evaluate("window.sends[1].begin") is True
+    page.wait_for_function("document.querySelector('#thinkingStatus').textContent === 'Drafting questions…'")

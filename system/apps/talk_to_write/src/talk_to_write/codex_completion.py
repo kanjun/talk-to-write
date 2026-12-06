@@ -47,29 +47,7 @@ def chat_request(path: str) -> dict:
         raise ThinkingError("The account settings aren't answering. Try again shortly.") from exc
 
 
-def subscription_account() -> tuple[str, Path]:
-    """Resolve account metadata only; Codex itself reads its own credentials."""
-    index = chat_request("/api/accounts")
-    rows = [
-        a for a in index.get("accounts", [])
-        if a.get("harness") == "codex" and a.get("reauth_method") == "chatgpt"
-    ]
-    if not rows:
-        raise ThinkingError("Connect your ChatGPT subscription in Studio to use Thinking.")
-    chosen = next(
-        (a for a in rows if a["id"] == index.get("default")),
-        next((a for a in rows if a["id"] == index.get("mru")), rows[0]),
-    )
-    account_id = str(chosen["id"])
-    if not account_id.isalnum():
-        raise ThinkingError("The OpenAI account could not be identified.")
-    account_dir = Path.home() / ".minds" / "accounts" / account_id
-    if not account_dir.is_dir():
-        raise ThinkingError("Your ChatGPT sign-in isn't available on this workspace.")
-    return account_id, account_dir
-
-
-def offered_models(account_id: str) -> list[dict]:
+def chatgpt_models(account_id: str) -> list[dict]:
     rows = chat_request(f"/api/accounts/{account_id}/model-options").get("options", [])
     models = [
         {"id": row["id"], "label": row.get("label", row["id"])}

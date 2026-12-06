@@ -8,17 +8,16 @@ import uuid
 from collections.abc import Callable
 from pathlib import Path
 
-from talk_to_write.codex_completion import (
-    CodexCompletion,
-    ThinkingAnswer,
-    ThinkingError,
-    offered_models,
-    subscription_account,
-)
+from talk_to_write.codex_completion import ThinkingAnswer, ThinkingError
+from talk_to_write.thinking_providers import Completion, Provider, connected_providers
 
 from talk_to_write.thinking_images import ThinkingImages
 from talk_to_write.thinking_focus import recent_messages
 from talk_to_write.essay_intentions import EssayIntentions
+
+
+# How long a read of the connected accounts is reused before asking Studio again.
+ACCOUNTS_TTL = 30.0
 
 
 def save_json(path: Path, value: dict) -> None:
@@ -59,31 +58,95 @@ class Thinking:
         self.read_context = read_context
         self.suggestions_path = suggestions_path
         self._lock = threading.RLock()
-        self._active: dict[str, CodexCompletion] = {}
-        self._models: list[dict] = []
-        self._account: tuple[str, Path] | None = None
+        self._active: dict[str, Completion] = {}
+        self._accounts: tuple[float, list[Provider], dict[str, str]] | None = None
+
+    def _connected(self) -> tuple[list[Provider], dict[str, str]]:
+        """Connected accounts, re-read at most every ACCOUNTS_TTL seconds.
+
+        Connecting or switching an account in Studio takes effect within that
+        window without restarting the app. If the account settings don't answer,
+        the last good answer keeps Thinking working.
+        """
+        now = time.monotonic()
+        with self._lock:
+            cached = self._accounts
+        if cached is not None and now - cached[0] < ACCOUNTS_TTL:
+            return cached[1], cached[2]
+        try:
+            providers, problems = connected_providers()
+        except ThinkingError:
+            if cached is None:
+                raise
+            # Keep the last good answer for another full window rather than asking again on every read:
+            # each attempt can block for the account settings' whole timeout.
+            with self._lock:
+                self._accounts = (now, cached[1], cached[2])
+            return cached[1], cached[2]
+        with self._lock:
+            self._accounts = (now, providers, problems)
+        return providers, problems
+
+    def _resolve(self) -> tuple[dict, Provider | None, dict[str, Provider]]:
+        """The settings to show, the account the chosen model runs on, and every model's account.
+
+        When the chosen model's account can't be loaded, the account is None and the
+        settings carry its error: the picker still opens, listing that model as
+        unavailable, so the writer can move to another account's model.
+        """
+        providers, problems = self._connected()
+        labelled = len(providers) > 1
+        models, by_model = [], {}
+        for provider in providers:
+            for m in provider.models:
+                if m["id"] in by_model:
+                    continue
+                by_model[m["id"]] = provider
+                label = m["label"]
+                if labelled and not label.startswith(provider.name):
+                    label = f"{label} ({provider.name})"
+                models.append({"id": m["id"], "label": label, "provider": provider.key})
+        path = self.root / "settings.json"
+        with self._lock:
+            saved = json.loads(path.read_text()) if path.exists() else {}
+        model = saved.get("model")
+        # Settings saved before Claude was supported have no provider; they were all ChatGPT.
+        saved_key = saved.get("provider", "chatgpt")
+        error = None
+        if model not in by_model:
+            same_account = next((p for p in providers if p.key == saved_key), None)
+            if model and saved_key in problems:
+                error = problems[saved_key]
+                models.append({"id": model, "label": f"{model} (unavailable)", "provider": saved_key})
+            elif model and same_account is not None:
+                # A model the account no longer offers: stay on that account.
+                model = same_account.default_model
+            else:
+                model = providers[0].default_model
+        provider = by_model.get(model) if error is None else None
+        if not saved and provider is not None:
+            # Bind the model the writer starts on to its account, so if that account later fails the
+            # model shows as unavailable instead of replies quietly moving to the other account.
+            with self._lock:
+                if not path.exists():
+                    save_json(path, {"model": model, "provider": provider.key})
+        settings = {"model": model, "effort": "high", "models": models,
+                    "connection": provider.name + " subscription" if provider else "Unavailable"}
+        if error is not None:
+            settings["error"] = error
+        return settings, provider, by_model
 
     def settings(self) -> dict:
-        with self._lock:
-            if self._account is None or not self._models:
-                account = subscription_account()
-                models = offered_models(account[0])
-                self._account, self._models = account, models
-            path = self.root / "settings.json"
-            saved = json.loads(path.read_text()) if path.exists() else {}
-            available = {m["id"] for m in self._models}
-            model = saved.get("model")
-            if model not in available:
-                model = "gpt-6.2-astra" if "gpt-6.2-astra" in available else self._models[0]["id"]
-            return {"model": model, "effort": "high", "models": self._models, "connection": "ChatGPT subscription"}
+        return self._resolve()[0]
 
     def set_model(self, model: str) -> dict:
+        settings, _, by_model = self._resolve()
+        provider = by_model.get(model)
+        if provider is None:
+            raise ThinkingError("That model isn't offered by your connected accounts.")
         with self._lock:
-            settings = self.settings()
-            if model not in {m["id"] for m in settings["models"]}:
-                raise ThinkingError("That model isn't offered by your ChatGPT subscription.")
-            save_json(self.root / "settings.json", {"model": model})
-            return {**settings, "model": model}
+            save_json(self.root / "settings.json", {"model": model, "provider": provider.key})
+        return {**settings, "model": model, "connection": provider.name + " subscription"}
 
     def _identity(self, side: str, item_id: str) -> str:
         path = self.root / "entries.json"
@@ -134,7 +197,9 @@ class Thinking:
         images = self.images.resolve(attachments or [])
         if not begin and not text.strip() and not images:
             raise ThinkingError("Write a message before sending.")
-        settings = self.settings()
+        settings, provider, _ = self._resolve()
+        if provider is None:
+            raise ThinkingError(settings.get("error") or "That model isn't offered by your connected accounts.")
         entry = self.read_entry(side, kind, item_id)
         background = self.read_context(entry) if self.read_context else {}
         with self._lock:
@@ -151,7 +216,7 @@ class Thinking:
                 return value
             if value["status"] == "running":
                 raise ThinkingError("A reply is already being written for this piece.")
-            completion = CodexCompletion()
+            completion = provider.completion()
             identity = value["id"]
             if not previous:
                 value["messages"].append({
@@ -183,23 +248,21 @@ class Thinking:
             run_dir = self.root / "runs" / identity / attempt
             worker = threading.Thread(
                 target=self._run,
-                args=(identity, request_id, completion, prompt, entry, settings["model"], run_dir, image_paths),
+                args=(identity, request_id, completion, prompt, entry, settings["model"], run_dir, image_paths,
+                      provider.account_dir),
                 name="thinking-" + identity[:8], daemon=True,
             )
             worker.start()
-            if self._account is not None:
-                self.intentions.schedule(identity, self._account[1], settings['model'])
+            self.intentions.schedule(identity, provider.account_dir, settings['model'], provider.completion)
             return value
 
     def _run(
-        self, identity: str, request_id: str, completion: CodexCompletion,
-        prompt: str, entry: dict, model: str, run_dir: Path, images: list[Path],
+        self, identity: str, request_id: str, completion: Completion,
+        prompt: str, entry: dict, model: str, run_dir: Path, images: list[Path], account_dir: Path,
     ) -> None:
         try:
-            if self._account is None:
-                raise ThinkingError("The ChatGPT connection isn't available.")
             path = self.suggestions_path(entry["side"], entry["id"]) if self.suggestions_path else None
-            answer = completion.complete(prompt, account_dir=self._account[1], model=model,
+            answer = completion.complete(prompt, account_dir=account_dir, model=model,
                                          run_dir=run_dir, images=images, suggestions_path=path)
             self._finish(identity, request_id, answer, entry, model, run_dir)
         except (ThinkingError, OSError, ValueError) as exc:

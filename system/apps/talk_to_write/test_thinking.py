@@ -44,9 +44,9 @@ def setup_conversation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, response
             return value() if callable(value) else value
 
     monkeypatch.setattr(thinking.EssayIntentions, "schedule", lambda *args: None)
-    monkeypatch.setattr(thinking, "subscription_account", lambda: ("account", tmp_path))
-    monkeypatch.setattr(thinking, "offered_models", lambda account: [{"id": "model", "label": "Model"}])
-    monkeypatch.setattr(thinking, "CodexCompletion", Completion)
+    provider = SimpleNamespace(key="test", name="Test", account_dir=tmp_path,
+                               models=[{"id": "model", "label": "Model"}], default_model="model", completion=Completion)
+    monkeypatch.setattr(thinking, "connected_providers", lambda: ([provider], {}))
     monkeypatch.setattr(thinking, "threading", SimpleNamespace(RLock=threading.RLock, Thread=make_thread))
 
     def read(side, kind, item_id):

@@ -39,14 +39,22 @@ and earned argument, movement and tension, whole-essay judgment, discussion firs
 when the writer is exploring, direct edits when they ask, and adapting to each
 writer's own draft and stated preferences rather than a house style.
 
-Thinking runs on the OpenAI account signed in with ChatGPT in Studio. The model
-selector lists that account's models. A short-lived `codex exec` runs per reply at
-high reasoning effort; no per-document agent stays in memory. `thinking-prompt.md`
-replaces the built-in model instructions; the child runs in an empty directory with
-project guidance, automatic skills instructions, and shell tools disabled. Its one
-tool reads this document's saved suggestion decisions. Authentication stays with
-Codex, and an ambient API key is removed from the child environment so the
-subscription is not silently replaced.
+Thinking runs on whichever AI account is connected in Studio: a ChatGPT
+subscription (through `codex exec`) or a Claude subscription (through `claude -p`).
+With both connected, the writer's default account in Studio decides which model
+is selected first (then the most recently used; ChatGPT otherwise), and the
+selector offers both accounts' models, labelled by account. Accounts are re-read
+at most every 30 seconds, so connecting one needs no restart; if Studio doesn't
+answer, the last good list is kept. A writer whose chosen model's account fails
+to load sees that account's error rather than a reply from the other account. `thinking_providers.py`
+owns that choice. One short-lived process runs per reply at high effort; no
+per-document agent stays in memory. `thinking-prompt.md` replaces the built-in
+instructions; the child runs in an empty directory with project guidance,
+settings, skills and shell tools disabled (Claude gets no built-in tools at all;
+attached images travel inline in its message). Claude runs only on a
+subscription account, never an API key. Its one tool reads this document's saved suggestion
+decisions. Authentication stays with each harness, and an ambient API key is
+removed from the child environment so the subscription is not silently replaced.
 
 `thinking/` under the app's data directory holds entry identities, conversations,
 model settings, intentions, and each run's inputs and outputs. Unsent drafts stay on
