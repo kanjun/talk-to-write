@@ -50,8 +50,10 @@ from the original agent onto a clean default-workspace-template base):
   CodeMirror source (built into `static/editor.js`) make the writing view.
 - `system/supervisord.conf.d/talk-to-write.conf` -- the supervisord program
   `talk-to-write`, which registers the app with `forward_port.py` from `app.toml`
-  and runs the `talk-to-write` console script (the workspace build installs the app
-  as its own uv tool from its `pyproject.toml`), serving on port **8099**.
+  and runs the `talk-to-write` console script, serving on port **8099**. The app is a
+  standalone uv project with its own `pyproject.toml` and `uv.lock`, outside the root
+  workspace: the program syncs the app's own `.venv` from that lock
+  (`uv sync --locked`) before it starts it.
 - `.agents/skills/talk-to-write` -- how a chat agent helps with a piece: where
   documents and the writer's spoken history live, and how to propose changes
   (`POST /api/proposals`), make a document or an HTML page.

@@ -30,7 +30,7 @@ exclude = [
 ]
 modification_rules = [
   "no personal demo media: no screenshots, recordings or rendered excerpts of the publisher's writing, conversations, accounts or data ship in the tree or the README; the only screenshots allowed are actual app captures of invented demonstration content (a fictional essay and sample conversation, captured on a scratch copy of the app with empty data), labelled as such in the README",
-  "packaging fits this template's workspace: the app is a member of the root uv workspace, so it carries no lockfile or uv source pins of its own (it inherits the root's), and its supervisord program runs the console script the workspace build installs as the app's own uv tool",
+  "packaging fits this template's workspace: the app is a standalone uv project, not a member of the root uv workspace -- it carries its own pyproject.toml and uv.lock (its own .venv is never committed), any source pins it needs are its own, and its supervisord program syncs that venv from the lock (uv sync --locked --project system/apps/talk_to_write) before it runs the app's console script from system/apps/talk_to_write/.venv/bin",
   "Canvas is the only category: remove any second category, notes-folder integration or route that could read a folder outside the app's data directory; unknown sides and saved hashes fall back to the Canvas list",
   "no publisher identity anywhere in included code, prompts, comments, docs, fixtures or assets: no names, gendered pronouns for the writer, personal preferences, private paths, domains, essay titles or passages, or conversation extracts",
   "test fixtures and examples use invented text only",

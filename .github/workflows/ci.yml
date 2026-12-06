@@ -80,8 +80,9 @@ jobs:
   # This repo publishes one app, Talk to Write, from a copy of a whole workspace.
   # The workspace's own suites (root, chat, system_interface and the system/
   # frontends) need a full workspace image to pass and are the template's to
-  # test, so CI here checks only what this repo owns: that the lockfile installs
-  # and that the Talk to Write app's tests pass.
+  # test, so CI here checks only what this repo owns: that the lockfiles match
+  # their projects and that the Talk to Write app installs from its own project
+  # and its tests pass.
   test:
     # Pinned, not ubuntu-latest: ubuntu-latest became 26.04, where
     # `playwright install --with-deps chromium` (playwright==1.58.0) fails with
@@ -113,19 +114,27 @@ jobs:
       # uv sync silently UPDATES a stale lock rather than failing, so without
       # this gate a pyproject change merged without `uv lock` passes CI while
       # shipping a lockfile that breaks every `uv sync --frozen` build path
-      # (build_workspace.sh, install_dependencies.sh).
-      - name: Check uv.lock matches pyproject
+      # (build_workspace.sh, install_dependencies.sh). Talk to Write is a
+      # standalone uv project with its own lock, so both locks are checked.
+      - name: Check uv.lock matches pyproject (root)
         run: uv lock --check
 
-      - name: Install Python dependencies
-        run: uv sync --all-packages
+      - name: Check uv.lock matches pyproject (Talk to Write)
+        working-directory: system/apps/talk_to_write
+        run: uv lock --check
+
+      # The app runs from its own venv, synced from its own lock, the way its
+      # supervisord program starts it.
+      - name: Install the Talk to Write app's dependencies
+        working-directory: system/apps/talk_to_write
+        run: uv sync --locked
 
       # The app's browser tests fall back to Playwright's own Chromium when the
       # workspace's Fortress build is absent (system/apps/talk_to_write/browser_launch.py).
       - name: Install Playwright browsers
+        working-directory: system/apps/talk_to_write
         run: uv run playwright install --with-deps chromium
 
       - name: Run the Talk to Write app's tests
         working-directory: system/apps/talk_to_write
         run: uv run pytest
-
