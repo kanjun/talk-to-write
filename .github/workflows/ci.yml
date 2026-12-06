@@ -73,7 +73,11 @@ jobs:
         run: python3 system/scripts/vendor_mngr_skill.py --check
 
   test:
-    runs-on: ubuntu-latest
+    # Pinned, not ubuntu-latest: ubuntu-latest became 26.04, where
+    # `playwright install --with-deps chromium` (playwright==1.58.0) fails with
+    # "Playwright does not support chromium on ubuntu26.04-x64". Move back to
+    # ubuntu-latest once the pinned playwright supports it.
+    runs-on: ubuntu-24.04
 
     steps:
       - uses: actions/checkout@v6
