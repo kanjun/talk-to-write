@@ -68,7 +68,6 @@ members = [
     "suggest-voice-edits-skill",
     "system-interface",
     "system-monitor",
-    "talk-to-write",
     "terminal-app",
     "tk-command-parsing",
     "update-app-skill",
@@ -4483,45 +4482,6 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/46/58/8c37dea7bbf769b20d58e7ace7e5edfe65b849442b00ffcdd56be88697c6/tabulate-0.10.0.tar.gz", hash = "sha256:e2cfde8f79420f6deeffdeda9aaec3b6bc5abce947655d17ac662b126e48a60d", size = 91754, upload-time = "2026-03-04T18:55:34.402Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/99/55/db07de81b5c630da5cbf5c7df646580ca26dfaefa593667fc6f2fe016d2e/tabulate-0.10.0-py3-none-any.whl", hash = "sha256:f0b0622e567335c8fabaaa659f1b33bcb6ddfe2e496071b743aa113f8774f2d3", size = 39814, upload-time = "2026-03-04T18:55:31.284Z" },
-]
-
-[[package]]
-name = "talk-to-write"
-version = "0.1.0"
-source = { editable = "system/apps/talk_to_write" }
-dependencies = [
-    { name = "flask" },
-    { name = "flask-sock" },
-    { name = "markdown" },
-    { name = "pillow" },
-    { name = "pydantic" },
-    { name = "werkzeug" },
-]
-
-[package.dev-dependencies]
-dev = [
-    { name = "imbue-common", extra = ["testing"] },
-    { name = "playwright" },
-    { name = "pytest-playwright" },
-    { name = "ty" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "flask", specifier = ">=3.0" },
-    { name = "flask-sock", specifier = ">=0.7" },
-    { name = "markdown", specifier = ">=3.5" },
-    { name = "pillow", specifier = ">=11" },
-    { name = "pydantic", specifier = ">=2" },
-    { name = "werkzeug", specifier = ">=3.0" },
-]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "imbue-common", extras = ["testing"], git = "https://github.com/imbue-ai/mngr?subdirectory=libs%2Fimbue_common&rev=6329ac789f4ac08f342db75d670e8451132fb097" },
-    { name = "playwright", specifier = "==1.58.0" },
-    { name = "pytest-playwright", specifier = ">=0.4" },
-    { name = "ty", specifier = "==0.0.87" },
 ]
 
 [[package]]

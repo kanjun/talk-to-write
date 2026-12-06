@@ -170,10 +170,6 @@ members = [
     "system/apps/system_interface",
     "system/apps/system_monitor",
     "system/apps/terminal",
-    # Talk to Write, the app this template publishes. It stays a member of the root
-    # workspace (template.toml modification_rules: no lockfile of its own), so it
-    # shares this lock and venv and its program runs .venv/bin/talk-to-write.
-    "system/apps/talk_to_write",
     "system/scripts",
     ".agents/shared/scripts",
     ".agents/skills/*/python",
