@@ -2100,8 +2100,18 @@ function loadVoice() {
   voiceModule ??= import(`/voice/voice.js?v=${window.PAGE_VERSION}`).catch((err) => { voiceModule = null; throw err; });
   return voiceModule;
 }
+// The on-device listener needs the speech runtime from the workspace chat's build; a workspace on an older
+// Studio release has none, and the browser's own listener (where there is one) is used instead.
+const OLD_WORKSPACE_MESSAGE = "Talking on this computer needs a newer Studio workspace. Talk from your phone, or open Talk to Write in a Chrome tab.";
+let runtimePresent = null;
+function hasSpeechRuntime() {
+  runtimePresent ??= fetch("/voice/assets/voice/vad/silero_vad_v5.onnx", { method: "HEAD", cache: "no-store" })
+    .then((r) => r.ok, () => false);
+  return runtimePresent;
+}
 async function pickListener() {
   if (!isTouchDevice()) {
+    if (!(await hasSpeechRuntime())) return SR ? browserListener() : OLD_WORKSPACE_MESSAGE;
     try {
       const voice = await loadVoice();
       if (voice.isSupported()) return deviceListener(voice);
@@ -2121,9 +2131,9 @@ async function startListening() {
   const picked = await pickListener();
   // Tapped again (or discarded) while the listener was being picked: nothing was heard.
   if (listener !== take) return;
-  if (!picked) {
+  if (!picked || typeof picked === "string") {
     listener = null; listening = false; stopUi();
-    toast("This browser can't turn speech into text. Use the keyboard's dictation key in the chat instead.");
+    toast(picked || "This browser can't turn speech into text. Use the keyboard's dictation key in the chat instead.");
     return;
   }
   listener = picked;

@@ -65,10 +65,11 @@
     layer.querySelector("p").textContent = stop.body;
     layer.querySelector(".tour-count").textContent = stops.length > 1 ? `${at + 1} of ${stops.length}` : "";
     layer.querySelector(".tour-back").hidden = at === 0;
-    layer.querySelector(".tour-skip").hidden = at === stops.length - 1;
+    layer.querySelector(".tour-skip").hidden = part === "doc" && at === stops.length - 1;
     layer.querySelector(".tour-next").textContent = at < stops.length - 1 ? "Next" : part === "canvas" ? "Got it" : "Start writing";
     place();
-    layer.querySelector(".tour-next").focus({ preventScroll: true });
+    // Only take the keyboard when nothing else has it, so a writer already typing keeps their keystrokes.
+    if (document.activeElement === document.body || layer.contains(document.activeElement)) layer.querySelector(".tour-next").focus({ preventScroll: true });
   }
 
   function place() {

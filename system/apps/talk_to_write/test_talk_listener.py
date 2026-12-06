@@ -14,6 +14,7 @@ from playwright.sync_api import sync_playwright
 # Everything the app writes while these run goes to a throwaway folder, never real writing.
 os.environ["TALK_TO_WRITE_DATA_DIR"] = tempfile.mkdtemp(prefix="ttw-test-", dir="/var/tmp")
 
+from browser_launch import CHROMIUM_EXECUTABLE  # noqa: E402
 from talk_to_write import runner  # noqa: E402
 
 APP_DIR = Path(__file__).parent
@@ -145,6 +146,8 @@ def _serve_through_the_app(page, said, *, fake_voice=True):
     page.route(f"{ORIGIN}/**", handle)
     if fake_voice:
         page.route(f"{ORIGIN}/voice/voice.js*", lambda route: route.fulfill(body=FAKE_VOICE_MODULE, content_type="text/javascript"))
+        # The fake listener needs no runtime, but the page asks whether the workspace has one first.
+        page.route(f"{ORIGIN}/voice/assets/voice/**", lambda route: route.fulfill(status=200, body=b""))
 
 
 @pytest.fixture
@@ -156,7 +159,7 @@ def _open(essay_id, *, touch, fake_voice=True):
     playwright = sync_playwright().start()
     # A browser that fails to open must not leave Playwright running for the next test.
     try:
-        browser = playwright.chromium.launch(executable_path="/opt/fortress/tilion-fortress/tilion")
+        browser = playwright.chromium.launch(executable_path=CHROMIUM_EXECUTABLE)
         context = browser.new_context(has_touch=touch, is_mobile=touch, viewport={"width": 390, "height": 800} if touch else {"width": 1200, "height": 800})
         page = context.new_page()
         page.add_init_script(FAKE_BROWSER_RECOGNITION)
@@ -329,16 +332,33 @@ def test_silence_on_a_phone_keeps_listening(phone):
 
 
 @pytest.mark.browser
-def test_a_workspace_without_the_speech_runtime_says_so_plainly(essay_id, monkeypatch, tmp_path):
-    # The real built module, with the chat's build missing.
+def test_a_computer_in_an_older_workspace_uses_the_browsers_listener(essay_id, monkeypatch, tmp_path):
+    # The real built module, with no chat build to take the speech runtime from (a workspace on an older release).
     monkeypatch.setattr(runner, "VOICE_RUNTIME_DIR", tmp_path / "not-built")
     playwright, browser, page, said = _open(essay_id, touch=False, fake_voice=False)
     try:
         page.locator("#mic").click()
-        assert _toast(page) == (
-            "Talking on this computer needs the workspace's speech files, which aren't there. "
-            "Restart the workspace, or talk from your phone."
-        )
+        page.wait_for_function("window.__recognizers.length === 1 && window.__recognizers[0].started")
+        page.evaluate("window.__recognizers[0].say('Heard by the browser', true)")
+        page.locator("#mic").click()
+        page.wait_for_function("document.querySelector('#liveText').textContent === ''")
+        assert [m["text"] for m in said] == ["Heard by the browser"]
+    finally:
+        browser.close()
+        playwright.stop()
+
+
+@pytest.mark.browser
+def test_an_older_workspace_with_no_browser_listener_says_so_plainly(essay_id, monkeypatch, tmp_path):
+    monkeypatch.setattr(runner, "VOICE_RUNTIME_DIR", tmp_path / "not-built")
+    playwright, browser, page, said = _open(essay_id, touch=False, fake_voice=False)
+    try:
+        # A browser with no speech service of its own (the desktop app's): its listener is gone before the page loads.
+        page.add_init_script("delete window.SpeechRecognition; delete window.webkitSpeechRecognition")
+        page.reload()
+        page.wait_for_function("typeof window.PAGE_VERSION === 'string'")
+        page.locator("#mic").click()
+        assert _toast(page).startswith("Talking on this computer needs a newer Studio workspace")
         page.wait_for_function("!document.querySelector('#mic').classList.contains('rec')")
         assert said == []
     finally:

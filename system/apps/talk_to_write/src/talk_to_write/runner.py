@@ -171,7 +171,7 @@ VOICE_TYPES = {
 # The speech runtime's own files (ONNX Runtime's WebAssembly, the speech detector's worklet and model) are not
 # kept here: every workspace's chat build already ships them, at the versions voice/build.sh pins the bundle to.
 VOICE_RUNTIME_DIR = Path(
-    os.environ.get("TALK_TO_WRITE_VOICE_RUNTIME_DIR", "system/apps/chat/imbue/chat/static/assets/voice")
+    os.environ.get("TALK_TO_WRITE_VOICE_RUNTIME_DIR", Path(__file__).resolve().parents[3] / "chat/imbue/chat/static/assets/voice")
 )
 
 
