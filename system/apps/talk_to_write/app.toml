@@ -11,6 +11,9 @@ program = "talk-to-write"
 # outside service, a job that outlives the window): a stop loses that work.
 # Kept running: Thinking replies must finish after the app window closes.
 stop_when_no_windows = false
+# The Talk button dictates and replies are read aloud: the shell hands the app's frames the
+# microphone (and the screen wake lock that keeps a phone awake while it listens).
+uses_microphone = true
 
 # How update-app boots a throwaway preview of this app: on a free port, over a
 # scratch copy of its data (see .agents/skills/update-app/scripts/preview_app.py).
