@@ -39,6 +39,28 @@ def claude_models(account_id: str) -> list[dict]:
     return [dict(m) for m in CLAUDE_MODELS]
 
 
+# How long `claude auth status` may take to say what kind of sign-in an account holds.
+AUTH_STATUS_TIMEOUT = 20
+
+
+def is_subscription(account_dir: Path) -> bool:
+    """Whether the account folder holds a Claude subscription sign-in, as Claude itself reports it.
+
+    Studio's account list cannot tell: a Console (pay-per-use) browser sign-in is listed the same way as a
+    subscription. `claude auth status` reports both as a "claude.ai" sign-in, with a subscription type only for a
+    subscription, which is how Studio's own Claude sign-in check tells them apart.
+    """
+    try:
+        done = subprocess.run(["claude", "auth", "status", "--json"], capture_output=True, text=True,
+                              timeout=AUTH_STATUS_TIMEOUT, env=child_env(account_dir), cwd=tempfile.gettempdir(),
+                              check=False)
+        status = json.loads(done.stdout)
+    except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+        raise ThinkingError("Couldn't check your Claude sign-in. Try again shortly.") from exc
+    return (isinstance(status, dict) and status.get("loggedIn") is True
+            and status.get("authMethod") == "claude.ai" and bool(status.get("subscriptionType")))
+
+
 class ClaudeCompletion:
     """Own exactly one subprocess, including cancellation and a bounded lifetime."""
 

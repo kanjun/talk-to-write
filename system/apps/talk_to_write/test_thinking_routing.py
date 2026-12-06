@@ -126,3 +126,33 @@ def test_reply_runs_on_the_chosen_models_account(make, tmp_path, monkeypatch):
     manager.submit("canvas", "doc", "one", "Again", "r2")
     workers[-1].join(timeout=5)
     assert calls == [("chatgpt", tmp_path / "chatgpt", "gpt-6.2-astra"), ("claude", tmp_path / "claude", "sonnet")]
+
+
+def test_the_model_a_writer_starts_on_stays_on_its_account_when_that_account_fails(make, tmp_path, monkeypatch):
+    # No model was ever chosen: the one shown first is still bound to its account, so a later ChatGPT
+    # failure shows it as unavailable instead of sending replies to Claude.
+    manager = make([provider("chatgpt", "ChatGPT", tmp_path, GPT), provider("claude", "Claude", tmp_path, CLAUDE)])
+    assert manager.settings()["model"] == "gpt-6.2-astra"
+    monkeypatch.setattr(thinking, "connected_providers",
+                        lambda: ([provider("claude", "Claude", tmp_path, CLAUDE)], {"chatgpt": "ChatGPT is down"}))
+    monkeypatch.setattr(thinking, "ACCOUNTS_TTL", 0.0)
+    settings = manager.settings()
+    assert settings["model"] == "gpt-6.2-astra"
+    assert settings["error"] == "ChatGPT is down"
+    with pytest.raises(ThinkingError, match="ChatGPT is down"):
+        manager.submit("canvas", "doc", "one", "Hello", "r1")
+
+
+def test_a_failed_account_read_keeps_the_last_good_answer_for_a_full_window(make, tmp_path, monkeypatch):
+    manager = make([provider("chatgpt", "ChatGPT", tmp_path, GPT)])
+    manager.settings()
+    attempts = []
+
+    def down():
+        attempts.append(1)
+        raise ThinkingError("The account settings aren't answering. Try again shortly.")
+    monkeypatch.setattr(thinking, "connected_providers", down)
+    manager._accounts = (manager._accounts[0] - thinking.ACCOUNTS_TTL - 1, *manager._accounts[1:])
+    for _ in range(3):
+        assert manager.settings()["model"] == "gpt-6.2-astra"
+    assert len(attempts) == 1

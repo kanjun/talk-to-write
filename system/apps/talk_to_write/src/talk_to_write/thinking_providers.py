@@ -14,7 +14,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict
 
-from talk_to_write.claude_completion import ClaudeCompletion, claude_models
+from talk_to_write.claude_completion import ClaudeCompletion, claude_models, is_subscription
 from talk_to_write.codex_completion import CodexCompletion, ThinkingError, chat_request, chatgpt_models
 
 
@@ -34,12 +34,13 @@ class Provider(BaseModel):
     completion: type[CodexCompletion] | type[ClaudeCompletion]
 
 
-# key, display name, the account row it accepts, its completion, its models, its preferred default
+# key, display name, the account row it accepts, its completion, its models, its preferred default, and a check
+# of the signed-in account folder that it bills a subscription (None when the account row already says so)
 _KINDS = (
     ("chatgpt", "ChatGPT", lambda a: a.get("harness") == "codex" and a.get("reauth_method") == "chatgpt",
-     CodexCompletion, chatgpt_models, "gpt-6.2-astra"),
+     CodexCompletion, chatgpt_models, "gpt-6.2-astra", None),
     ("claude", "Claude", lambda a: a.get("harness") == "claude" and a.get("reauth_method") == "subscription",
-     ClaudeCompletion, claude_models, "opus"),
+     ClaudeCompletion, claude_models, "opus", is_subscription),
 )
 
 
@@ -62,7 +63,7 @@ def connected_providers() -> tuple[list[Provider], dict[str, str]]:
     preferred = [index.get("default"), index.get("mru")]
     ranked: list[tuple[int, int, Provider]] = []
     problems: dict[str, str] = {}
-    for position, (key, name, accepts, completion, list_models, preferred_model) in enumerate(_KINDS):
+    for position, (key, name, accepts, completion, list_models, preferred_model, bills_subscription) in enumerate(_KINDS):
         rows = [a for a in accounts if accepts(a)]
         if not rows:
             continue
@@ -72,6 +73,10 @@ def connected_providers() -> tuple[list[Provider], dict[str, str]]:
             problems[key] = f"Your {name} sign-in isn't available on this workspace."
             continue
         try:
+            if bills_subscription is not None and not bills_subscription(account_dir):
+                problems[key] = (f"Your {name} sign-in is billed per use, not a subscription. "
+                                 f"Thinking only runs on a {name} subscription.")
+                continue
             models = list_models(chosen["id"])
         except ThinkingError as exc:
             problems[key] = str(exc)

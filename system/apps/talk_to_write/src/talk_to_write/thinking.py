@@ -78,6 +78,10 @@ class Thinking:
         except ThinkingError:
             if cached is None:
                 raise
+            # Keep the last good answer for another full window rather than asking again on every read:
+            # each attempt can block for the account settings' whole timeout.
+            with self._lock:
+                self._accounts = (now, cached[1], cached[2])
             return cached[1], cached[2]
         with self._lock:
             self._accounts = (now, providers, problems)
@@ -120,6 +124,12 @@ class Thinking:
             else:
                 model = providers[0].default_model
         provider = by_model.get(model) if error is None else None
+        if not saved and provider is not None:
+            # Bind the model the writer starts on to its account, so if that account later fails the
+            # model shows as unavailable instead of replies quietly moving to the other account.
+            with self._lock:
+                if not path.exists():
+                    save_json(path, {"model": model, "provider": provider.key})
         settings = {"model": model, "effort": "high", "models": models,
                     "connection": provider.name + " subscription" if provider else "Unavailable"}
         if error is not None:
